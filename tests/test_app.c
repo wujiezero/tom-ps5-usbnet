@@ -590,6 +590,7 @@ static void *native_client(void *root)
 
     assert(http_exchange("GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:" PORT_TEXT "\r\n\r\n", reply, sizeof reply) == 0);
     assert(strstr(reply, "200 OK") && strstr(reply, "\"mode\":\"native\"") && strstr(reply, "\"port\":" PORT_TEXT));
+    assert(strstr(reply, "\"api\":1") && strstr(reply, "\"features\":[\"apps\",\"saves\",\"standby\",\"pkg_url\",\"hw\",\"rp_pin\"]"));
     snprintf(request, sizeof request, "GET /fs/list?path=%s HTTP/1.1\r\nHost: 127.0.0.1:" PORT_TEXT "\r\n\r\n", (const char *)root);
     assert(http_exchange(request, reply, sizeof reply) == 0 && strstr(reply, "200 OK") && strstr(reply, "\"entries\""));
     /* A page on another site may not drive this one. */

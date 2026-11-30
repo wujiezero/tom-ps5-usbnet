@@ -40,6 +40,7 @@ struct smb_session;
 /* Whether the adapter's network is up: then a server is tried there first, and on the
  * console's own network if it does not answer. */
 void smb_client_use_adapter(int up);
+int smb_client_adapter_up(void);
 /* *over is "usb" or "console": the network that reached the server. */
 int smb_connect_share(const struct smb_server *server, const char *share, struct smb_session **out, const char **over);
 void smb_disconnect(struct smb_session *s);

@@ -32,6 +32,7 @@ void files_job_set(uint64_t bytes);
 /* Short status/error detail exposed in /fs/job (e.g. "promoting", "0x80990005"). */
 void files_job_detail(const char *detail);
 int files_job_canceled(void);
+int files_job_is_running(void);
 /* NULL or "" for done, "canceled", or the failure's code; on failure, if `to` was set,
  * whatever the job wrote at its target is removed. Frees the slot. */
 void files_job_end(const char *error_code);

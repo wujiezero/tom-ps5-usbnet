@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* See pkg_install.h. Never logs filenames, IP addresses, MACs, or Content IDs. */
 #include "pkg_install.h"
+#include "http_fetch.h"
 #include "files.h"
 #include "pkg_appinst.h"
 #include "pkg_stream.h"
@@ -43,6 +44,11 @@ struct browser_pkg_job {
     char header_cid[48];
     uint64_t size;
     int64_t mtime;
+};
+
+struct url_pkg_job {
+    struct http_url url;
+    char label[256];
 };
 
 static void (*g_log)(const char *);
@@ -145,6 +151,15 @@ static int read_pkg_header(struct smb_session *s, void *f, uint8_t hdr[PKG_HEADE
     return 0;
 }
 
+
+static const char *source_error_code(int error)
+{
+    if (error == HTTP_FETCH_CHANGED) return "source_changed";
+    if (error == HTTP_FETCH_UNREACHABLE) return "source_unreachable";
+    if (error == HTTP_FETCH_FAILED || error == HTTP_FETCH_BAD_URL) return "source_failed";
+    return smb_error_code(error);
+}
+
 /* Shared Sony installer invocation and status-polling loop for both SMB and Browser streams. */
 static const char *run_appinst_loop(struct pkg_stream *stream, uint64_t size, const char *label, const char *header_cid)
 {
@@ -178,6 +193,13 @@ static const char *run_appinst_loop(struct pkg_stream *stream, uint64_t size, co
         long now = mono_ms();
         int clients = pkg_stream_active_clients(stream);
         int smb_err = pkg_stream_last_smb_error(stream);
+        int http_err = pkg_stream_last_http_error(stream);
+
+        if (http_err) smb_err = http_err;
+        if (http_err == HTTP_FETCH_CHANGED) {
+            code = "source_changed";
+            break;
+        }
 
         if (poll_rc == 0 && st.downloaded > 0) progress = st.downloaded > size ? size : st.downloaded;
         if (progress > last_progress) {
@@ -208,6 +230,7 @@ static const char *run_appinst_loop(struct pkg_stream *stream, uint64_t size, co
                 }
                 if (st.error_code == APPINST_ERR_NO_SPACE_1 || st.error_code == APPINST_ERR_NO_SPACE_2) code = "no_space";
                 else if (st.error_code == APPINST_ERR_CANCELED) code = "canceled";
+                else if (smb_err) code = source_error_code(smb_err);
                 else code = "install_failed";
                 break;
             } else if (st.state == PKG_STATE_TRANSFERRING && clients > 0) {
@@ -220,7 +243,7 @@ static const char *run_appinst_loop(struct pkg_stream *stream, uint64_t size, co
         if (smb_err && clients == 0) {
             if (!smb_err_at) smb_err_at = now;
             if (now - smb_err_at >= PKG_SMB_ERR_WAIT_MS) {
-                code = smb_error_code(smb_err);
+                code = source_error_code(smb_err);
                 break;
             }
         } else {
@@ -228,7 +251,7 @@ static const char *run_appinst_loop(struct pkg_stream *stream, uint64_t size, co
         }
 
         if (now - started_ms >= PKG_GRACE_MS && now - last_active_ms >= PKG_STALL_MS) {
-            code = smb_err ? smb_error_code(smb_err) : "install_failed";
+            code = smb_err ? source_error_code(smb_err) : "install_failed";
             break;
         }
 
@@ -236,6 +259,10 @@ static const char *run_appinst_loop(struct pkg_stream *stream, uint64_t size, co
     }
 
     if (files_job_canceled()) {
+        /* The installer may be blocked inside a range read, and the worker serving
+         * it may be waiting for a browser pull that is never coming (up to
+         * STREAM_PULL_WAIT_MS). Wake the stream first so cancelling cannot hang. */
+        pkg_stream_signal_stop(stream);
         pkg_appinst_cancel(cid);
         code = "canceled";
     }
@@ -356,6 +383,111 @@ int pkg_install_smb(const struct smb_server *server, const char *share, const ch
         wipe(j, sizeof *j);
         free(j);
     }
+    return result;
+}
+
+
+
+static int url_error(struct http_stream *stream, int status, const char *code)
+{
+    char body[128];
+
+    snprintf(body, sizeof body, "{\"error\":\"%s\",\"detail\":\"\"}", code);
+    return http_respond(stream, status, "application/json", body);
+}
+
+/* ---- HTTP URL PKG streaming --------------------------------------------------- */
+
+static void *pkg_url_thread(void *arg)
+{
+    struct url_pkg_job *j = arg;
+    struct pkg_stream *stream = NULL;
+    unsigned char hdr[PKG_HEADER_BYTES];
+    char etag[128] = "", modified[128] = "", validator[160] = "", header_cid[48] = "";
+    const char *code = NULL;
+    uint64_t size = 0;
+    int err;
+
+    err = http_fetch_probe(&j->url, &size, etag, sizeof etag, modified, sizeof modified, hdr);
+    if (err) {
+        files_job_end(err == HTTP_FETCH_UNREACHABLE ? "source_unreachable" : err == HTTP_FETCH_CHANGED ? "source_changed" : "source_failed");
+        free(j);
+        return NULL;
+    }
+    if (size < PKG_MIN_BYTES || !is_valid_pkg_magic(hdr)) {
+        files_job_end("bad_pkg");
+        free(j);
+        return NULL;
+    }
+    extract_header_cid(hdr, header_cid);
+    snprintf(validator, sizeof validator, "%s", etag[0] ? etag : modified);
+    (void)files_job_size(size);
+    if (files_job_canceled()) {
+        files_job_end("canceled");
+        free(j);
+        return NULL;
+    }
+    if (pkg_stream_start_http(&j->url, size, validator, &stream) != 0) {
+        files_job_end("failed");
+        free(j);
+        return NULL;
+    }
+    code = run_appinst_loop(stream, size, j->label, header_cid);
+    pkg_stream_stop(stream);
+    files_job_end(code);
+    free(j);
+    return NULL;
+}
+
+static int read_form_body(const struct http_request *r, struct http_stream *stream, char *out, size_t cap)
+{
+    size_t have = r->body_length;
+
+    if (!r->has_length || r->length >= cap || have > r->length) return -1;
+    memcpy(out, r->body, have);
+    while (have < r->length) {
+        ssize_t n = stream->read(stream->context, out + have, (size_t)r->length - have);
+
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        have += (size_t)n;
+    }
+    out[have] = 0;
+    return 0;
+}
+
+int pkg_install_url_route(const struct http_request *r, struct http_stream *stream)
+{
+    char *body = malloc(2048), url_text[1024], name[256] = "";
+    struct url_pkg_job *j;
+    int started = 0, result;
+
+    if (!body) return url_error(stream, 500, "failed");
+    if (files_job_is_running()) {
+        free(body);
+        return url_error(stream, 409, "busy");
+    }
+    if (read_form_body(r, stream, body, 2048) != 0 || http_query_text(body, "url", url_text, sizeof url_text) != 0 ||
+        http_query_text(body, "name", name, sizeof name) < -1) {
+        free(body);
+        return url_error(stream, 400, "bad_request");
+    }
+    free(body);
+    j = calloc(1, sizeof *j);
+    if (!j) return url_error(stream, 500, "failed");
+    if (http_url_parse(url_text, &j->url) != 0) {
+        free(j);
+        return url_error(stream, 400, "bad_url");
+    }
+    if (!name[0]) {
+        const char *base = strrchr(j->url.path, '/');
+
+        snprintf(name, sizeof name, "%s", base ? base + 1 : "package.pkg");
+    }
+    if (!pkg_install_is_pkg_name(name)) snprintf(j->label, sizeof j->label, "%s.pkg", name);
+    else snprintf(j->label, sizeof j->label, "%s", name);
+    result = files_job_run(stream, "pkg", j->label, NULL, "", pkg_url_thread, j, &started);
+    if (!started) free(j);
     return result;
 }
 

@@ -383,6 +383,7 @@ static void test_stream_server(void)
 static void wait_job(const char *want_substr)
 {
     int i;
+    char last[1024] = "";
 
     for (i = 0; i < 500; i++) {
         char *body = NULL;
@@ -394,10 +395,12 @@ static void wait_job(const char *want_substr)
             fprintf(stderr, "unexpected job state: %s (wanted %s)\n", body, want_substr);
             exit(1);
         }
+        snprintf(last, sizeof last, "%s", body);
         free(body);
         if (match) return;
         usleep(10000);
     }
+    fprintf(stderr, "job stuck: %s (wanted %s)\n", last, want_substr);
     CHECK(!"job timed out");
 }
 

@@ -17,6 +17,8 @@
  * ps5upload: upstream says the order matters (ps5-payload-dev/sdk#26), and a
  * library opened with dlopen() is not searched by dlsym(RTLD_DEFAULT). */
 #include "tile.h"
+#include "apps.h"
+#include "sony.h"
 #include "http_server.h"
 #include "crash.h"
 #include "log.h"
@@ -154,36 +156,13 @@ static int write_files(void)
 
     if (write_sce_sys(TILE_DIR "/sce_sys", param, (size_t)length) != 0) return -1;
     if (write_in(TILE_DIR, "eboot.bin", g_eboot, sizeof g_eboot - 1) != 0) return -1;
-    if (write_sce_sys(USER_APP "/sce_sys", param, (size_t)length) != 0) return -1;
-    if (write_in(USER_APP, "icon0.png", app_icon, app_icon_length) != 0) return -1;
-    if (make_parents(APPMETA) != 0) return -1;
-    if (write_in(APPMETA, "param.json", param, (size_t)length) != 0) return -1;
-    return write_in(APPMETA, "icon0.png", app_icon, app_icon_length);
+    return apps_stage(TILE_DIR, TITLE);
 }
 
 static void remove_tree(const char *path, int depth)
 {
-    struct stat st;
-    struct dirent *e;
-    DIR *d;
-
-    if (lstat(path, &st) != 0) return;
-    if (!S_ISDIR(st.st_mode)) {
-        unlink(path);
-        return;
-    }
-    if (depth > 4) return;
-    d = opendir(path);
-    if (!d) return;
-    while ((e = readdir(d)) != NULL) {
-        char child[MAX_PATH_BYTES];
-
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        snprintf(child, sizeof child, "%s/%s", path, e->d_name);
-        remove_tree(child, depth + 1);
-    }
-    closedir(d);
-    rmdir(path);
+    (void)depth;
+    apps_remove_tree(path, 0);
 }
 
 /* ---- the bind -------------------------------------------------------------- */
@@ -195,46 +174,14 @@ static int bound(void)
     return statfs(MOUNT_POINT, &fs) == 0 && !strcmp(fs.f_mntonname, MOUNT_POINT);
 }
 
-/* FW 13 mounts /system_ex read-only, though it was not seen so on this console. */
-static int remount_writable(void)
-{
-    struct statfs fs;
-    struct iovec iov[6];
-    char fstype[] = "fstype", fspath[] = "fspath", from[] = "from", mount_at[] = "/system_ex";
-
-    if (statfs(mount_at, &fs) != 0 || strcmp(fs.f_mntonname, mount_at)) return -1;
-    iov[0] = (struct iovec){fstype, sizeof fstype};
-    iov[1] = (struct iovec){fs.f_fstypename, strlen(fs.f_fstypename) + 1};
-    iov[2] = (struct iovec){fspath, sizeof fspath};
-    iov[3] = (struct iovec){mount_at, sizeof mount_at};
-    iov[4] = (struct iovec){from, sizeof from};
-    iov[5] = (struct iovec){fs.f_mntfromname, strlen(fs.f_mntfromname) + 1};
-    return nmount(iov, 6, MNT_UPDATE);
-}
 
 static const char *bind_folder(void)
 {
-    char fstype[] = "fstype", nullfs[] = "nullfs", from[] = "from", fspath[] = "fspath", source[] = TILE_DIR, target[] = MOUNT_POINT;
-    struct iovec iov[6];
-    int made;
+    const char *failure = NULL;
 
-    if (make_parents("/system_ex/app") != 0 && errno != EROFS) return "mkdir_app";
-    made = mkdir(MOUNT_POINT, 0755);
-    if (made != 0 && errno == EROFS) {
-        say("tile: /system_ex is read-only, remount %d", remount_writable());
-        made = mkdir(MOUNT_POINT, 0755);
-    }
-    if (made != 0 && errno != EEXIST) return "mkdir_target";
-    if (bound() && unmount(MOUNT_POINT, 0) != 0 && unmount(MOUNT_POINT, MNT_FORCE) != 0) return "unbind";
-    iov[0] = (struct iovec){fstype, sizeof fstype};
-    iov[1] = (struct iovec){nullfs, sizeof nullfs};
-    iov[2] = (struct iovec){from, sizeof from};
-    iov[3] = (struct iovec){source, sizeof source};
-    iov[4] = (struct iovec){fspath, sizeof fspath};
-    iov[5] = (struct iovec){target, sizeof target};
-    if (nmount(iov, 6, 0) != 0) return "nmount";
+    if (apps_bind(TITLE, TILE_DIR, &failure) != 0) return failure ? failure : "nmount";
     if (access(MOUNT_POINT "/eboot.bin", F_OK) != 0) {
-        unmount(MOUNT_POINT, MNT_FORCE);
+        apps_unbind(TITLE);
         return "bind_hides_eboot";
     }
     return NULL;
@@ -261,25 +208,16 @@ static int registered(void)
 
 static const char *register_title(void)
 {
-    init_fn initialize = (init_fn)appinst_symbol("sceAppInstUtilInitialize");
-    install_dir_fn install_dir = (install_dir_fn)appinst_symbol("sceAppInstUtilAppInstallTitleDir");
-    install_all_fn install_all = (install_all_fn)appinst_symbol("sceAppInstUtilAppInstallAll");
-    int result;
+    uint32_t rc = 0;
 
-    say("tile: initialize %s, install-dir %s, install-all %s", initialize ? "found" : "missing", install_dir ? "found" : "missing",
-        install_all ? "found" : "missing");
-    checkpoint();
-    if (!install_dir && !install_all) return "no_install_api";
-    if (initialize) {
-        step("calling the installer's initialize");
-        say("tile: initialize returned %#x", (unsigned)initialize());
+    step("calling the installer");
+    if (apps_install(TITLE, &rc) != 0) {
+        say("tile: the installer returned %#x", (unsigned)rc);
+        return rc ? "install_refused" : "no_install_api";
     }
-    step(install_dir ? "calling install-dir" : "calling install-all");
-    result = install_dir ? install_dir(TITLE, "/user/app/", 0) : install_all(NULL);
-    usleep(SONY_SETTLE_US);
-    say("tile: the installer returned %#x", (unsigned)result);
+    say("tile: the installer returned %#x", (unsigned)rc);
     checkpoint();
-    return result == 0 || (unsigned)result == APPINST_ALREADY ? NULL : "install_refused";
+    return NULL;
 }
 
 static void *install_thread(void *unused)
@@ -370,6 +308,7 @@ static int uninstall(void)
         say("tile: no uninstall function");
         return -1;
     }
+    sony_lock();
     if (initialize) initialize();
     step("calling uninstall");
     saved = kernel_get_ucred_authid(pid);
@@ -378,6 +317,7 @@ static int uninstall(void)
     if (saved)
         for (attempt = 0; attempt < 3 && kernel_get_ucred_authid(pid) != saved; attempt++) kernel_set_ucred_authid(pid, saved);
     usleep(SONY_SETTLE_US);
+    sony_unlock();
     say("tile: uninstall returned %#x", (unsigned)result);
     return result;
 }

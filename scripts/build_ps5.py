@@ -21,7 +21,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ["src/main.c", "src/adapter.c", "src/log.c", "src/vendor.c", "src/vendor_regs.c", "src/net.c", "src/http_server.c",
            "src/app_assets.c", "src/files.c", "src/tile.c", "src/crash.c", "src/local_http.c", "src/ncm.c", "src/rtl.c", "src/smb.c", "src/smb_client.c", "src/smb_net.c",
-           "src/smb_lwip.c", "src/secret.c", "src/forward.c", "src/forward_lwip.c", "src/pkg_stream.c", "src/pkg_install.c", "src/pkg_appinst.c", "port/sys_arch.c"]
+           "src/smb_lwip.c", "src/secret.c", "src/forward.c", "src/forward_lwip.c", "src/pkg_stream.c", "src/pkg_install.c", "src/pkg_appinst.c", "src/http_fetch.c", "src/sony.c", "src/mgmt.c", "src/apps.c",
+           "src/hw.c", "src/mp1_clock.c", "src/rp_pin.c", "port/sys_arch.c"]
 LWIP_DIRECTORIES = ["third_party/lwip/src/core", "third_party/lwip/src/core/ipv4", "third_party/lwip/src/api"]
 FLAGS = ["-DUN_COND_REALTIME", "-Iport", "-Ithird_party/lwip/src/include"]
 # libsmb2 is third-party: no -Werror. Its socket calls go to src/smb_net.c (include/smb_sock.h).
@@ -174,6 +175,7 @@ def elf_summary(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", default=None)
+    parser.add_argument("--port", type=int, default=None, help="TILE_PORT override for a side-by-side test build")
     args = parser.parse_args()
 
     zig = pinned_input("zig", ".cache/zig-0.14.1", "39f3dc5e79c22088ce878edc821dedb4ca5a1cd9f5ef915e9b3cc3053e8faefa")
@@ -205,9 +207,10 @@ def main():
     for source, warnings in sources:
         prefix = "smb2-" if source.startswith("third_party/libsmb2/") else ""
         result = objects / (prefix + Path(source).stem + ".o")
+        extra_flags = [f"-DTILE_PORT={args.port}"] if args.port else []
         run([zig_bin, "clang", "-target", "x86_64-sie-ps5", "-O2", "-fPIC",
              "-fvisibility-nodllstorageclass=default", "-fno-stack-protector", "-fno-plt",
-             "-femulated-tls", f"-ffile-prefix-map={ROOT}=."] + warnings + ["-Iinclude"] + FLAGS +
+             "-femulated-tls", f"-ffile-prefix-map={ROOT}=."] + warnings + ["-Iinclude"] + FLAGS + extra_flags +
             ["-isystem", zig_include, "-isystem", str(sdk / "target/include"),
              "-c", str(ROOT / source), "-o", str(result)], environment)
         compiled.append(str(result))

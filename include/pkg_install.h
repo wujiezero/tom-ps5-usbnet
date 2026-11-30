@@ -19,4 +19,7 @@ int pkg_install_smb(const struct smb_server *server, const char *share, const ch
 
 /* Browser streaming install routes under /pkg/browser/. Returns HTTP_NOT_MINE outside /pkg/. */
 int pkg_install_route(const struct http_request *request, struct http_stream *stream);
+
+/* /mgmt/pkg/install: form-encoded url= and optional name=. */
+int pkg_install_url_route(const struct http_request *request, struct http_stream *stream);
 #endif

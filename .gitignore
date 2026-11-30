@@ -5,3 +5,6 @@ __pycache__/
 *.pyc
 src/app_assets.c
 .DS_Store
+.claude/
+test-logs/
+test-logs的替身

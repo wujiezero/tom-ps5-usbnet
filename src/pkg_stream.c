@@ -3,6 +3,7 @@
  * keep-alive, HEAD, single byte Range requests (206 Partial Content / 416), and a
  * per-stream SMB handle pool with transient SMB_DROPPED/SMB_TIMEOUT reconnects. */
 #include "pkg_stream.h"
+#include "http_fetch.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -56,6 +57,9 @@ struct smb_slot {
 
 struct pkg_stream {
     int browser_mode;
+    int http_mode;
+    struct http_url upstream;
+    char validator[160];
     struct smb_server server;
     char share[128];
     char path[1024];
@@ -538,6 +542,40 @@ static int stream_range_from_browser(struct pkg_stream *st, int fd, uint64_t off
     return 0;
 }
 
+
+struct http_sink_ctx {
+    int fd;
+    struct pkg_stream *st;
+};
+
+static int http_sink(void *opaque, const unsigned char *data, size_t len)
+{
+    struct http_sink_ctx *c = opaque;
+
+    if (fd_write_all(c->fd, data, len) != 0) return -1;
+    __atomic_add_fetch(&c->st->served, len, __ATOMIC_RELAXED);
+    return 0;
+}
+
+/* One upstream GET covers the installer range whole; the body is forwarded to the
+ * installer as it arrives. A drop mid-body resumes at the missing offset inside
+ * http_fetch_stream, so a slow upstream is asked for every byte once. */
+static int stream_range_from_http(struct pkg_stream *st, int fd, uint64_t offset, uint64_t length)
+{
+    struct http_sink_ctx ctx = {fd, st};
+    int rc;
+
+    http_fetch_set_stop(&st->stop);
+    rc = http_fetch_stream(&st->upstream, offset, offset + length - 1, st->validator, http_sink, &ctx);
+    http_fetch_set_stop(NULL);
+    if (rc == HTTP_FETCH_SINK) return -1;
+    if (rc != 0) {
+        __atomic_store_n(&st->last_smb_error, rc - 1000, __ATOMIC_RELAXED);
+        return -1;
+    }
+    return 0;
+}
+
 static void register_fd(struct pkg_stream *st, int fd)
 {
     int i;
@@ -647,7 +685,7 @@ static void *worker_main(void *opaque)
             g_stream_log(msg);
         }
         if (!is_head && length > 0) {
-            int rc = st->browser_mode ? stream_range_from_browser(st, fd, first, length) : stream_range_from_smb(st, fd, first, length);
+            int rc = st->browser_mode ? stream_range_from_browser(st, fd, first, length) : st->http_mode ? stream_range_from_http(st, fd, first, length) : stream_range_from_smb(st, fd, first, length);
 
             if (rc != 0) break;
         }
@@ -769,7 +807,6 @@ fail:
     pthread_cond_destroy(&st->done_cond);
     pthread_mutex_destroy(&st->lock);
     wipe(&st->server, sizeof st->server);
-    free(st);
     return -1;
 }
 
@@ -790,7 +827,31 @@ int pkg_stream_start(const struct smb_server *server, const char *share, const c
         st->pool[0].session = initial_session;
         st->pool[0].file = initial_file;
     }
-    if (start_common(st) != 0) return -1;
+    if (start_common(st) != 0) {
+        free(st);
+        return -1;
+    }
+    *out = st;
+    return 0;
+}
+
+
+int pkg_stream_start_http(const struct http_url *url, uint64_t size, const char *validator, struct pkg_stream **out)
+{
+    struct pkg_stream *st;
+
+    if (!url || !out) return -1;
+    st = calloc(1, sizeof *st);
+    if (!st) return -1;
+    st->http_mode = 1;
+    st->upstream = *url;
+    snprintf(st->validator, sizeof st->validator, "%s", validator ? validator : "");
+    st->size = size;
+    st->mtime = 0;
+    if (start_common(st) != 0) {
+        free(st);
+        return -1;
+    }
     *out = st;
     return 0;
 }
@@ -805,7 +866,10 @@ int pkg_stream_start_browser(uint64_t size, int64_t mtime, struct pkg_stream **o
     st->browser_mode = 1;
     st->size = size;
     st->mtime = mtime;
-    if (start_common(st) != 0) return -1;
+    if (start_common(st) != 0) {
+        free(st);
+        return -1;
+    }
     *out = st;
     return 0;
 }
@@ -893,6 +957,14 @@ int pkg_stream_active_clients(const struct pkg_stream *st)
     n = st->active_workers;
     pthread_mutex_unlock((pthread_mutex_t *)&st->lock);
     return n;
+}
+
+
+int pkg_stream_last_http_error(const struct pkg_stream *st)
+{
+    int value = __atomic_load_n(&st->last_smb_error, __ATOMIC_RELAXED);
+
+    return value <= -1001 && value >= -1004 ? value + 1000 : 0;
 }
 
 int pkg_stream_last_smb_error(const struct pkg_stream *st)

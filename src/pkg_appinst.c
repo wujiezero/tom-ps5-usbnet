@@ -7,6 +7,7 @@
  * Never calls sceAppInstUtilTerminate() because tile.c shares the same process. */
 #include "pkg_appinst.h"
 #include "log.h"
+#include "sony.h"
 
 #include <dlfcn.h>
 #include <inttypes.h>
@@ -116,6 +117,7 @@ const char *pkg_appinst_start(const char *uri, const char *content_name, char *o
         say("pkg: sceAppInstUtilInstallByPackage missing");
         return "no_install_api";
     }
+    sony_lock();
     ensure_init();
     meta = calloc(1, APPINST_META_HEAP);
     pkg_info = calloc(1, APPINST_PKG_INFO_HEAP);
@@ -124,11 +126,14 @@ const char *pkg_appinst_start(const char *uri, const char *content_name, char *o
         free(meta);
         free(pkg_info);
         free(playgo);
+        sony_unlock();
         return "no_memory";
     }
     meta->uri = uri ? uri : "";
     if (content_name && content_name[0]) meta->content_name = content_name;
     rc = install_fn(meta, pkg_info, playgo);
+    usleep(SONY_POST_SLEEP_US);
+    sony_unlock();
     say("pkg: install (name=%s) returned %#x", (content_name && content_name[0]) ? "set" : "none", (unsigned)rc);
     if (rc == 0) {
         pkg_info->content_id[APPINST_CONTENT_ID_SIZE - 1] = 0;
@@ -172,7 +177,10 @@ int pkg_appinst_poll(const char *content_id, struct pkg_appinst_status *out)
     }
     raw = calloc(1, APPINST_STATUS_HEAP);
     if (!raw) return -1;
+    sony_lock();
     rc = status_fn(content_id, raw);
+    usleep(SONY_POST_SLEEP_US);
+    sony_unlock();
     if (!logged_first) {
         logged_first = 1;
         say("pkg: poll rc=%#x dl=%" PRIu64 " total=%" PRIu64 " err=%#x", (unsigned)rc, raw->downloaded_size, raw->total_size,
@@ -203,8 +211,12 @@ void pkg_appinst_cancel(const char *content_id)
     if (!content_id || !content_id[0]) return;
     cancel_fn = (appinst_cancel_fn)dlsym(RTLD_DEFAULT, "sceAppInstUtilCancelInstall");
     if (cancel_fn) {
-        int rc = cancel_fn(content_id);
+        int rc;
 
+        sony_lock();
+        rc = cancel_fn(content_id);
+        usleep(SONY_POST_SLEEP_US);
+        sony_unlock();
         say("pkg: cancel returned %#x", (unsigned)rc);
     }
 }

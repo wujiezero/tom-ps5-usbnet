@@ -24,6 +24,13 @@ int pkg_stream_start(const struct smb_server *server, const char *share, const c
 /* Starts listening on 127.0.0.1 (ephemeral port) backed by on-demand browser chunk pulls. */
 int pkg_stream_start_browser(uint64_t size, int64_t mtime, struct pkg_stream **out);
 
+/* Starts the same loopback endpoint backed by ranged fetches from an upstream HTTP URL. */
+struct http_url;
+int pkg_stream_start_http(const struct http_url *url, uint64_t size, const char *validator, struct pkg_stream **out);
+
+/* Negative HTTP_FETCH_* when the upstream failed, or 0. */
+int pkg_stream_last_http_error(const struct pkg_stream *st);
+
 /* Waits up to `timeout_ms` for a needed byte range. Returns 1 with req_id/offset/len,
  * 0 on timeout (idle), or -1 when the stream is stopping. */
 int pkg_stream_pull_need(struct pkg_stream *st, uint64_t *req_id, uint64_t *offset, size_t *len, int timeout_ms);

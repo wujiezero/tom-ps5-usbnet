@@ -40,6 +40,11 @@ void smb_client_use_adapter(int up)
     __atomic_store_n(&g_adapter, up, __ATOMIC_RELAXED);
 }
 
+int smb_client_adapter_up(void)
+{
+    return __atomic_load_n(&g_adapter, __ATOMIC_RELAXED);
+}
+
 const char *smb_error_code(int error)
 {
     switch (error) {

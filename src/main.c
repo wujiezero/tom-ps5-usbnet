@@ -13,11 +13,13 @@
  *
  * MAC addresses have to be in the frames and are never logged. */
 #include "adapter.h"
+#include "apps.h"
 #include "crash.h"
 #include "files.h"
 #include "forward.h"
 #include "local_http.h"
 #include "log.h"
+#include "mgmt.h"
 #include "net.h"
 #include "pkg_install.h"
 #include "pkg_stream.h"
@@ -121,7 +123,7 @@ static int info(void *context, char *out, size_t capacity)
         }
     }
     snprintf(out, capacity, "{\"name\":\"" APP_NAME "\",\"version\":\"" APP_VERSION "\",\"mode\":\"%s\",\"adapter\":\"%s\",\"ip\":\"%s\","
-        "\"port\":%d,\"link_mbps\":%u,\"max_mbps\":%u,\"usb_ip\":\"%s\",\"native_ip\":\"%s\",\"native_port\":%d}",
+        "\"port\":%d,\"link_mbps\":%u,\"max_mbps\":%u,\"api\":1,\"features\":[\"apps\",\"saves\",\"standby\",\"pkg_url\",\"hw\",\"rp_pin\"],\"usb_ip\":\"%s\",\"native_ip\":\"%s\",\"native_port\":%d}",
         g.native ? "native" : usb ? "usb" : "fallback", chip_name(), usb ? usb_ip : native_ip, usb ? 80 : TILE_PORT,
         g.native || !g.link_up ? 0 : g.link_mbps, g.native ? 0 : vnd_regs_max_mbps(), g.native ? "" : usb_ip, native_ip, TILE_PORT);
     return 0;
@@ -158,6 +160,8 @@ static int route(void *context, const struct http_request *request, struct http_
         tile_install();
         return http_respond(stream, 200, "application/json", "{}");
     }
+    result = mgmt_route(request, stream);
+    if (result != HTTP_NOT_MINE) return result;
     result = forward_route(request, stream);
     if (result != HTTP_NOT_MINE) return result;
     result = pkg_install_route(request, stream);
@@ -472,7 +476,10 @@ static void run_network(void)
     if (g.link_up) wait_for_address();
     crash_stage("taking rights");
     g.elevated = tile_elevate() == 0;
-    if (g.elevated) files_sweep();
+    if (g.elevated) {
+        files_sweep();
+        apps_remount_start();
+    }
     crash_stage("starting the page");
     watch_page(now_ms());
     if (g.elevated) tile_resume();
@@ -609,7 +616,10 @@ static int run_native(void)
     smb_client_use_adapter(0);
     forward_set_store(FORWARD_STORE);   /* edited here, used with an adapter */
     crash_stage("taking rights");
-    if (tile_elevate() == 0) files_sweep();
+    if (tile_elevate() == 0) {
+        files_sweep();
+        apps_remount_start();
+    }
     if (listen_everywhere() != 0) {
         say("port %d stayed held", TILE_PORT);
         notify("端口被占用，已退出");

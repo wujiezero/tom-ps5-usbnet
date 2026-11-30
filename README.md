@@ -12,6 +12,7 @@
 - 主屏幕图标，点开就用主机浏览器打开页面
 - 手动硬盘测速
 - 连接 NAS（SMB），浏览共享文件夹，把文件或文件夹直接拷到内置存储、M.2 或外接硬盘
+- 管理接口：供电脑上的 ps5-manage 等工具列出/登记游戏、管理存档、待机、按 URL 流式安装 PKG、读取硬件状态
 - 端口转发：用网卡的 IP 访问主机上其他插件的端口，比如 FTP、ELF 加载器
 - 没有能用的 USB 网卡时走主机自带网络，文件管理和 NAS 照样能用
 - 网卡插着但网线没插、中途拔掉或拿不到 IP 时，自动改走主机自带网络，网线接回后自动切回网卡
@@ -75,6 +76,35 @@ RTL8156B 在 2.5G 链路下，上传到扩展存储约 141 MB/s。RTL8157 在 5G
 4. 进度在页面底部，可以随时取消。复制失败或取消时，拷了一半的内容会被删掉。
 
 支持 SMB 2/3（Windows 共享、群晖、威联通、Samba 等）。复制功能只能从 NAS 拷到主机，目标位置有同名项目时不会覆盖。插着 USB 网卡时先用网卡连 NAS，连不上再走主机自带网络，页面底部会显示走的哪条线路。
+
+### 管理接口（供 ps5-manage 使用）
+
+页面之外还提供一组给电脑端工具调用的管理接口（JSON 返回），和页面一样开在同一个端口上：
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/info` | 版本、接口版本 `api` 和功能列表 `features` |
+| `GET /mgmt/apps` | 列出主机上的游戏和应用 |
+| `GET /mgmt/appdb` | 导出应用数据库（`?part=wal` 取 wal 文件） |
+| `POST /mgmt/apps/register` | 把游戏文件夹登记到主屏幕（`?path=...`）；系统安装器已安装过的游戏会拒绝（`installed`） |
+| `POST /mgmt/apps/unregister` | 取消登记或卸载（`?title_id=...`） |
+| `GET /mgmt/saves` | 列出存档（可按 `?title_id=` 过滤） |
+| `POST /mgmt/saves/delete` | 删除存档（`?path=...`） |
+| `POST /mgmt/power/standby` | 主机待机 |
+| `POST /mgmt/pkg/install` | 从 HTTP URL 流式安装 PKG（表单 `url=`、`name=`） |
+| `GET /mgmt/hw` | 温度、功耗、风扇、CPU 核心频率、逻辑核心数、内存页表占用/Swap/常驻、当前游戏和帧率 |
+| `POST /mgmt/rp/pin` | 生成远程游玩配对码 |
+| `POST /mgmt/rp/cancel` | 取消配对码 |
+
+硬件读数（`/mgmt/hw`）在 0.4.1 起不再依赖 ps5upload 辅助程序：CPU 核心频率优先用
+`sceKernelGetCpuCoreClock`，不可用时从 `/dev/mp1` 读 SMU 目标频率；
+内存总量/占用用 `get_page_table_stats` 的页表统计（失败时退回页数 sysctl 和 16 GiB 默认），
+Swap/常驻用 `vm.swap_total` / `vm.swap_avail` 与 `vm.stats.vm.v_wire_count`。CPU 负载仍取决于
+`sceKernelGetCpuUsageAll`，零售固件不可用时返回 null。`/dev/mp1` 只保留两个 GET ioctl，不会修改时钟。
+
+这些接口和页面其他部分一样**没有登录**，能访问端口的人都能调用；只在信得过的局域网里用。
+
+已登记游戏的挂载在**插件每次运行时**恢复（按 `/data/tom-ps5-usbnet/apps.txt`），不是主机开机时：主机重启后，要再运行一次本插件（或让加载器自动运行它），这些游戏的图标才能重新打开。
 
 ### 端口转发
 

@@ -1186,6 +1186,16 @@ void files_job_detail(const char *detail)
     pthread_mutex_unlock(&g_job.lock);
 }
 
+int files_job_is_running(void)
+{
+    int running;
+
+    pthread_mutex_lock(&g_job.lock);
+    running = g_job.running;
+    pthread_mutex_unlock(&g_job.lock);
+    return running;
+}
+
 int files_job_canceled(void)
 {
     return __atomic_load_n(&g_job.cancel, __ATOMIC_RELAXED);

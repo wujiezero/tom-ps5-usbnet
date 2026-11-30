@@ -18,6 +18,8 @@
 #define FAULT_INSTRUCTION(state) ((unsigned long)(state)->uc_mcontext.mc_rip)
 #endif
 
+static void catch_signal(int signo);
+
 static const char *volatile g_stage = "start";
 
 void crash_stage(const char *what)
@@ -25,10 +27,24 @@ void crash_stage(const char *what)
     g_stage = what;
 }
 
+/* src/hw.c's strong override arms a per-thread recovery point around the Sony
+ * telemetry getters, which can fault in some contexts; this weak no-op is what
+ * every binary without hw.c gets. */
+__attribute__((weak)) int hw_guard_try_recover(int signo, void (*reinstall)(int))
+{
+    (void)signo;
+    (void)reinstall;
+    return 0;
+}
+
 static void fatal(int signo, siginfo_t *info, void *context)
 {
     const ucontext_t *state = context;
 
+    /* An armed hardware getter faulted: reinstall this handler (SA_RESETHAND has
+     * already reset it) inside hw_guard_try_recover and jump back; the field reads
+     * as unavailable instead of the process dying. Never returns when armed. */
+    (void)hw_guard_try_recover(signo, catch_signal);
     say("fatal signal %d: instruction %#lx, address %p, this ELF's handler at %p, last step: %s", signo,
         FAULT_INSTRUCTION(state), info->si_addr, (void *)fatal, g_stage);
     checkpoint();
