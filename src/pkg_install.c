@@ -117,6 +117,7 @@ static int is_valid_pkg_magic(const uint8_t hdr[PKG_HEADER_BYTES])
     if (hdr[0] != 0x7f) return 0;
     if (hdr[1] == 'C' && hdr[2] == 'N' && hdr[3] == 'T') return 1;
     if (hdr[1] == 'F' && hdr[2] == 'I' && hdr[3] == 'H') return 1;
+    if (hdr[1] == 'L' && hdr[2] == 'I' && hdr[3] == 'H') return 1;
     return 0;
 }
 

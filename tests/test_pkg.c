@@ -453,6 +453,12 @@ static void test_install_orchestrator(void)
     run_install_direct("ps5game.pkg", "\"state\":\"done\"", 0);
     CHECK(smb_fake_sessions == 0);
 
+    /* 1c. LIH patch magic accepted end-to-end */
+    snprintf(bad_path, sizeof bad_path, "%s/media/ps5patch.pkg", g_nas);
+    write_fake_pkg_magic(bad_path, 65536, "\x7f" "LIH");
+    run_install_direct("ps5patch.pkg", "\"state\":\"done\"", 0);
+    CHECK(smb_fake_sessions == 0);
+
     /* 2. Bad magic rejected before starting HTTP stream */
     snprintf(bad_path, sizeof bad_path, "%s/media/badmagic.pkg", g_nas);
     write_fake_pkg(bad_path, 4096, 0);
