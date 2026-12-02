@@ -947,10 +947,14 @@ static void test_profile(void)
         memset(auth, 0, sizeof auth);
         auth[0] = 0x01;
         memcpy(auth + 0x44, "TESTTOKEN0123456789", 19);
-        st = request_raw("POST", "/mgmt/profile/np/signin?slot=1&uid=10000001", auth, sizeof auth, &body);
+        st = request_raw("POST", "/mgmt/profile/np/signin?slot=1&uid=10000001&region=jp", auth, sizeof auth, &body);
         CHECK(st == 200 && strstr(body, "\"ok\":true") && strstr(body, "\"backup_created\":true")
               && strstr(body, "\"auth_written\":true") && strstr(body, "\"signed_in\":true")
+              && strstr(body, "\"country\":\"jp\"") && strstr(body, "\"locale\":\"ja-JP\"")
               && strstr(body, "\"dob\":\"1983-04-12\""));
+        free(body);
+        st = request("POST", "/mgmt/profile/np/signin?slot=1&uid=10000001&region=zz", NULL, &body);
+        CHECK(st == 400 && strstr(body, "\"detail\":\"region\""));
         free(body);
     }
     st = request("GET", "/mgmt/profile/np/state?slot=1&uid=10000001", NULL, &body);

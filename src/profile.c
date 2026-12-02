@@ -863,20 +863,39 @@ struct np_region {
     const char *locale;
 };
 
+static const struct np_region NP_REGIONS[30] = {
+    {"jp", "ja", "ja-JP"}, {"us", "en", "en-US"}, {"fr", "fr", "fr-FR"}, {"es", "es", "es-ES"},
+    {"de", "de", "de-DE"}, {"it", "it", "it-IT"}, {"nl", "nl", "nl-NL"}, {"pt", "pt", "pt-PT"},
+    {"ru", "ru", "ru-RU"}, {"kr", "ko", "ko-KR"}, {"tw", "zh", "zh-TW"}, {"cn", "zh", "zh-CN"},
+    {"fi", "fi", "fi-FI"}, {"se", "sv", "sv-SE"}, {"dk", "da", "da-DK"}, {"no", "no", "no-NO"},
+    {"pl", "pl", "pl-PL"}, {"br", "pt", "pt-BR"}, {"gb", "en", "en-GB"}, {"tr", "tr", "tr-TR"},
+    {"mx", "es", "es-MX"}, {"sa", "ar", "ar-SA"}, {"ca", "fr", "fr-CA"}, {"cz", "cs", "cs-CZ"},
+    {"hu", "hu", "hu-HU"}, {"gr", "el", "el-GR"}, {"ro", "ro", "ro-RO"}, {"th", "th", "th-TH"},
+    {"vn", "vi", "vi-VN"}, {"id", "id", "id-ID"},
+};
+
 static struct np_region np_region_for_lang(int32_t sys_lang)
 {
-    static const struct np_region table[30] = {
-        {"jp", "ja", "ja-JP"}, {"us", "en", "en-US"}, {"fr", "fr", "fr-FR"}, {"es", "es", "es-ES"},
-        {"de", "de", "de-DE"}, {"it", "it", "it-IT"}, {"nl", "nl", "nl-NL"}, {"pt", "pt", "pt-PT"},
-        {"ru", "ru", "ru-RU"}, {"kr", "ko", "ko-KR"}, {"tw", "zh", "zh-TW"}, {"cn", "zh", "zh-CN"},
-        {"fi", "fi", "fi-FI"}, {"se", "sv", "sv-SE"}, {"dk", "da", "da-DK"}, {"no", "no", "no-NO"},
-        {"pl", "pl", "pl-PL"}, {"br", "pt", "pt-BR"}, {"gb", "en", "en-GB"}, {"tr", "tr", "tr-TR"},
-        {"mx", "es", "es-MX"}, {"sa", "ar", "ar-SA"}, {"ca", "fr", "fr-CA"}, {"cz", "cs", "cs-CZ"},
-        {"hu", "hu", "hu-HU"}, {"gr", "el", "el-GR"}, {"ro", "ro", "ro-RO"}, {"th", "th", "th-TH"},
-        {"vn", "vi", "vi-VN"}, {"id", "id", "id-ID"},
-    };
-    if (sys_lang >= 0 && sys_lang < 30) return table[sys_lang];
-    return table[1];
+    if (sys_lang >= 0 && sys_lang < 30) return NP_REGIONS[sys_lang];
+    return NP_REGIONS[1];
+}
+
+static int np_region_by_country(const char *code, struct np_region *out)
+{
+    size_t i;
+    char lc[3];
+
+    if (!code || !code[0] || !code[1] || code[2]) return -1;
+    lc[0] = (code[0] >= 'A' && code[0] <= 'Z') ? (char)(code[0] + 32) : code[0];
+    lc[1] = (code[1] >= 'A' && code[1] <= 'Z') ? (char)(code[1] + 32) : code[1];
+    lc[2] = 0;
+    for (i = 0; i < 30; i++) {
+        if (!strcmp(NP_REGIONS[i].country, lc)) {
+            *out = NP_REGIONS[i];
+            return 0;
+        }
+    }
+    return -1;
 }
 
 static void patch_cfg_str(uint8_t *cfg, size_t off, const char *val, size_t field_len)
@@ -971,13 +990,13 @@ static int np_signin_route(const struct http_request *r, struct http_stream *str
 {
     struct prof_syms s;
     struct jbuf j;
-    struct np_region reg;
     uint32_t slot_u = 0, uid_req = 0, uid = 0;
     uint64_t acct_id = 0;
     int32_t sys_lang = 1;
+    struct np_region reg;
     int slot, slot_uid = 0, backup_created = 0, auth_written = 0, cfg_written = 0, reg_failed = 0, opt_failed = 0, res;
-    int have_auth_body = 0;
-    char name[32] = "", np_email[65] = "", dir_logical[128], fp[768];
+    int have_auth_body = 0, have_region_req = 0;
+    char name[32] = "", np_email[65] = "", region_req[16] = "", dir_logical[128], fp[768];
     uint8_t *auth_buf = NULL, *cfg = NULL;
     size_t cfg_len = NP_CONFIG_DAT_LEN;
     uint8_t id_le[8];
@@ -987,6 +1006,11 @@ static int np_signin_route(const struct http_request *r, struct http_stream *str
         return mgmt_error(stream, 400, "bad_request", "slot");
     if (parse_u32_query(r->query, "uid", &uid_req) < 0)
         return mgmt_error(stream, 400, "bad_request", "uid");
+    if (http_query_text(r->query, "region", region_req, sizeof region_req) == 0 && region_req[0]) {
+        if (np_region_by_country(region_req, &reg) != 0)
+            return mgmt_error(stream, 400, "bad_request", "region");
+        have_region_req = 1;
+    }
     slot = (int)slot_u;
 
     if (r->has_length && r->length > 0) {
@@ -1057,8 +1081,10 @@ static int np_signin_route(const struct http_request *r, struct http_stream *str
         return mgmt_error(stream, 500, "failed", "np_backup_failed");
     }
 
-    if (s.sys_param_int) (void)s.sys_param_int(1, &sys_lang);
-    reg = np_region_for_lang(sys_lang);
+    if (!have_region_req) {
+        if (s.sys_param_int) (void)s.sys_param_int(1, &sys_lang);
+        reg = np_region_for_lang(sys_lang);
+    }
     snprintf(np_email, sizeof np_email, "%.16s@a8.%.2s.np.playstation.net", name, reg.country);
     for (i = 0; i < 8; i++) id_le[i] = (uint8_t)((acct_id >> (i * 8)) & 0xffu);
 
