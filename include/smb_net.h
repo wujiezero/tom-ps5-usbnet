@@ -26,4 +26,6 @@ long smb_lwip_readv(int fd, const void *iov, int count);
 long smb_lwip_writev(int fd, const void *iov, int count);
 /* One socket: `want` and the result in SMB_LWIP_* bits. 0 on a timeout. */
 int smb_lwip_poll(int fd, int want, int timeout_ms);
+/* Resolve an IPv4 host via lwIP's DNS resolver; returns 0 with network-order IPv4. */
+int smb_lwip_resolve(const char *host, uint32_t *addr_be);
 #endif

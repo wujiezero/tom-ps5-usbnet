@@ -14,4 +14,6 @@
 #define poll smb_poll
 #define readv smb_readv
 #define writev smb_writev
+#define getaddrinfo smb_getaddrinfo
+#define freeaddrinfo smb_freeaddrinfo
 #endif

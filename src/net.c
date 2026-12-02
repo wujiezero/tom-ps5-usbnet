@@ -19,7 +19,7 @@
 #include <string.h>
 
 #define HTTP_PORT 80
-#define MAX_WORKERS 8
+#define MAX_WORKERS 12
 #define IO_TIMEOUT_S 30
 #define WORKER_STACK (1024 * 1024)
 #define WORKER_WAIT_MS 3000
@@ -78,7 +78,12 @@ int net_start(const uint8_t mac[6], const struct link_ops *link)
     memcpy(g_mac, mac, sizeof g_mac);
     g_link = *link;
     net_heap = malloc(MEM_SIZE + 4096);
-    if (!net_heap || sys_sem_new(&ready, 0) != ERR_OK) return -1;
+    if (!net_heap) return -1;
+    if (sys_sem_new(&ready, 0) != ERR_OK) {
+        free(net_heap);
+        net_heap = NULL;
+        return -1;
+    }
     tcpip_init(core_ready, &ready);
     sys_sem_wait(&ready);
     sys_sem_free(&ready);
@@ -165,6 +170,7 @@ static void *worker_main(void *opaque)
     free(opaque);
     http_serve(work.backend, &stream);
     lwip_close(work.fd);
+    lwip_socket_thread_cleanup();
     pthread_mutex_lock(&g_workers_lock);
     g_workers--;
     pthread_mutex_unlock(&g_workers_lock);
@@ -223,20 +229,26 @@ int net_serve(const struct http_backend *backend, int (*keep_going)(void))
     address.sin_port = lwip_htons(HTTP_PORT);
     if (listener < 0 || lwip_bind(listener, (struct sockaddr *)&address, sizeof address) < 0 ||
             lwip_listen(listener, 16) < 0 || lwip_ioctl(listener, FIONBIO, &nonblocking) < 0) {
+        int saved = errno;
+
         if (listener >= 0) lwip_close(listener);
+        errno = saved;
         return -1;
     }
     while (keep_going()) {
-        struct sockaddr_in client;
-        socklen_t size = sizeof client;
-        int fd = lwip_accept(listener, (struct sockaddr *)&client, &size);
+        struct pollfd pfd = {listener, POLLIN, 0};
+        int ready = lwip_poll(&pfd, 1, 50);
 
-        if (fd < 0) {
-            sys_msleep(10);
-            continue;
+        if (ready <= 0) continue;
+        for (;;) {
+            struct sockaddr_in client;
+            socklen_t size = sizeof client;
+            int fd = lwip_accept(listener, (struct sockaddr *)&client, &size);
+
+            if (fd < 0) break;
+            connection_options(fd);
+            if (start_worker(backend, fd) != 0) lwip_close(fd);
         }
-        connection_options(fd);
-        if (start_worker(backend, fd) != 0) lwip_close(fd);
     }
     lwip_close(listener);
     for (waited = sys_now(); sys_now() - waited < WORKER_WAIT_MS; sys_msleep(10)) {

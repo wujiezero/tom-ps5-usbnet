@@ -534,6 +534,108 @@ static void guards(void)
     CHECK(simple("GET", big) == 400);
     free(big);
     CHECK(simple("GET", "/fs/nothing") == 404);
+    /* Empty Host header must be rejected. */
+    {
+        struct memory m = {0};
+        struct http_stream stream = {&m, memory_read, memory_write};
+        const char *wire = "GET /fs/volumes HTTP/1.1\r\nHost: \r\n\r\n";
+
+        m.in = (const uint8_t *)wire;
+        m.in_length = strlen(wire);
+        http_serve(&g_backend, &stream);
+        CHECK(!strncmp((char *)m.out, "HTTP/1.1 403", 12));
+        free(m.out);
+    }
+    /* Case-insensitive Origin and default :80 normalization, plus trailing OWS on Host. */
+    {
+        struct memory m = {0};
+        struct http_stream stream = {&m, memory_read, memory_write};
+        const char *wire = "POST /fs/cancel HTTP/1.1\r\nHost: 127.0.0.1   \r\nOrigin: HTTP://127.0.0.1:80\r\n\r\n";
+
+        m.in = (const uint8_t *)wire;
+        m.in_length = strlen(wire);
+        http_serve(&g_backend, &stream);
+        CHECK(!strncmp((char *)m.out, "HTTP/1.1 200", 12));
+        free(m.out);
+    }
+    /* HTTP/1.1 Keep-Alive serves multiple sequential requests on one connection. */
+    {
+        struct memory m = {0};
+        struct http_stream stream = {&m, memory_read, memory_write};
+        const char *wire =
+            "GET /fs/volumes HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+            "GET /fs/volumes HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+            "GET /fs/volumes HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        const char *p;
+        int ok_count = 0;
+
+        m.in = (const uint8_t *)wire;
+        m.in_length = strlen(wire);
+        http_serve(&g_backend, &stream);
+        CHECK(m.out != NULL);
+        p = (const char *)m.out;
+        while ((p = strstr(p, "HTTP/1.1 200 OK\r\n")) != NULL) {
+            ok_count++;
+            p += 17;
+        }
+        CHECK(ok_count == 3);
+        CHECK(strstr((const char *)m.out, "Connection: keep-alive\r\n") != NULL);
+        CHECK(strstr((const char *)m.out, "Connection: close\r\n") != NULL);
+        free(m.out);
+    }
+    /* Gzipped GET / vs inflated plain GET /. */
+    {
+        struct memory gz = {0}, plain = {0};
+        struct http_stream s_gz = {&gz, memory_read, memory_write};
+        struct http_stream s_pl = {&plain, memory_read, memory_write};
+        const char *w_gz = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: deflate, gzip\r\n\r\n";
+        const char *w_pl = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        const char *sep;
+
+        gz.in = (const uint8_t *)w_gz;
+        gz.in_length = strlen(w_gz);
+        http_serve(&g_backend, &s_gz);
+        CHECK(!strncmp((char *)gz.out, "HTTP/1.1 200 OK", 15));
+        CHECK(strstr((char *)gz.out, "Content-Encoding: gzip\r\n") != NULL);
+        sep = strstr((char *)gz.out, "\r\n\r\n");
+        CHECK(sep != NULL);
+        {
+            const uint8_t *payload = (const uint8_t *)(sep + 4);
+            size_t plen = gz.out_length - (size_t)(payload - gz.out);
+
+            CHECK(plen == app_page_gz_length);
+            CHECK(plen >= 18 && payload[0] == 0x1f && payload[1] == 0x8b);
+        }
+        free(gz.out);
+
+        plain.in = (const uint8_t *)w_pl;
+        plain.in_length = strlen(w_pl);
+        http_serve(&g_backend, &s_pl);
+        CHECK(!strncmp((char *)plain.out, "HTTP/1.1 200 OK", 15));
+        CHECK(strstr((char *)plain.out, "Content-Encoding:") == NULL);
+        sep = strstr((char *)plain.out, "\r\n\r\n");
+        CHECK(sep != NULL);
+        {
+            const char *html = sep + 4;
+            size_t hlen = plain.out_length - (size_t)((const uint8_t *)html - plain.out);
+
+            CHECK(hlen == app_page_length);
+            CHECK(!strncmp(html, "<!doctype html>", 15));
+            CHECK(strstr(html, "<title>tom-ps5-usbnet</title>") != NULL);
+            CHECK(strstr(html, "</html>") != NULL);
+        }
+        free(plain.out);
+    }
+    /* http_form_text decodes '+' as space and distinguishes absent (1) vs invalid (-1). */
+    {
+        char out[16];
+
+        CHECK(http_form_text("a=hello+world&b=1", "a", out, sizeof out) == 0 && !strcmp(out, "hello world"));
+        CHECK(http_form_text("a=hello+world", "missing", out, sizeof out) == 1 && out[0] == 0);
+        CHECK(http_form_text("a=%ZZ", "a", out, sizeof out) == -1);
+        /* Query text must keep literal '+' for filenames. */
+        CHECK(http_query_text("path=a+b.txt", "path", out, sizeof out) == 0 && !strcmp(out, "a+b.txt"));
+    }
 }
 
 static void remove_all(const char *path)

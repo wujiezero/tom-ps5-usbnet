@@ -212,6 +212,7 @@ static void finish_rx(int i, unsigned status)
         if (g.rx_errors >= MAX_RX_ERRORS) lose("bulk IN failures:", (int)g.rx_errors);
         return;
     }
+    g.rx_errors = 0;
     g.rx_done++;
     g_endpoints[i].flags &= (uint8_t)~USB_FS_FLAG_CLEAR_STALL;
     if (g.done_count < VND_MAX_RX) g.done[g.done_count++] = i;
@@ -239,6 +240,7 @@ static int reap(void)
         }
         taken++;
         i = done.ep_index;
+        if (i < 0 || i >= EP_COUNT) continue;
         status = g_endpoints[i].status;
         if (i >= EP_TX0) finish_tx(i - EP_TX0, status);
         else finish_rx(i, status);

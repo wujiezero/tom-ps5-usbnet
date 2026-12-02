@@ -17,7 +17,7 @@ struct mount_row {
 struct reg_row {
     uint32_t key;
     int integer;
-    char text[64];
+    char text[80];
     unsigned char binary[8];
     int has_int, has_text, has_bin;
 };
@@ -36,8 +36,8 @@ static char g_app_title[16] = "PPSA01234";
 int sony_test_pin_rc(int rc) { int old = g_pin_rc; g_pin_rc = rc; return old; }
 int sony_test_install_rc(int rc) { int old = g_install_rc; g_install_rc = rc; return old; }
 int sony_test_uninstall_rc(int rc) { int old = g_uninstall_rc; g_uninstall_rc = rc; return old; }
-int sony_test_standby_calls(void) { return g_standby_calls; }
-int sony_test_cancel_calls(void) { return g_cancel_calls; }
+int sony_test_standby_calls(void) { return __atomic_load_n(&g_standby_calls, __ATOMIC_ACQUIRE); }
+int sony_test_cancel_calls(void) { return __atomic_load_n(&g_cancel_calls, __ATOMIC_ACQUIRE); }
 const char *sony_test_mount_source(const char *target)
 {
     int i;
@@ -51,7 +51,8 @@ void sony_test_reset(void)
     memset(g_mounts, 0, sizeof g_mounts);
     memset(g_regs, 0, sizeof g_regs);
     g_pin_rc = g_install_rc = g_uninstall_rc = 0;
-    g_standby_calls = g_cancel_calls = 0;
+    __atomic_store_n(&g_standby_calls, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_cancel_calls, 0, __ATOMIC_RELEASE);
     g_pin = 12345678;
     g_foreground = 10000001;
     g_big_pid = 0;
@@ -147,12 +148,35 @@ static int reg_get_str(uint32_t key, char *out, int cap)
     return 0;
 }
 
+static int reg_set_str(uint32_t key, const char *value, size_t size)
+{
+    struct reg_row *r = reg_row(key, 1);
+
+    if (!r || !value || size == 0) return -1;
+    if (size >= sizeof r->text) size = sizeof r->text - 1;
+    memset(r->text, 0, sizeof r->text);
+    memcpy(r->text, value, size);
+    r->text[sizeof r->text - 1] = 0;
+    r->has_text = 1;
+    return 0;
+}
+
 static int reg_get_bin(uint32_t key, void *out, size_t cap)
 {
     struct reg_row *r = reg_row(key, 0);
 
     if (!r || !r->has_bin || cap < 8) return -1;
     memcpy(out, r->binary, 8);
+    return 0;
+}
+
+static int reg_set_bin(uint32_t key, const void *value, size_t size)
+{
+    struct reg_row *r = reg_row(key, 1);
+
+    if (!r || !value || size < 8) return -1;
+    memcpy(r->binary, value, 8);
+    r->has_bin = 1;
     return 0;
 }
 
@@ -186,8 +210,8 @@ static int user_list(int *out) { int i; for (i = 0; i < 16; i++) out[i] = -1; ou
 static int user_name(int32_t uid, char *out, size_t cap) { (void)uid; snprintf(out, cap, "tester"); return 0; }
 static int rp_init(void *a, size_t b) { (void)a; (void)b; return 0; }
 static int rp_pin(uint32_t *out) { *out = g_pin; return g_pin_rc; }
-static int rp_notify(int code) { (void)code; g_cancel_calls++; return 0; }
-static int standby_enter(void) { g_standby_calls++; return 0; }
+static int rp_notify(int code) { (void)code; __atomic_fetch_add(&g_cancel_calls, 1, __ATOMIC_RELEASE); return 0; }
+static int standby_enter(void) { __atomic_fetch_add(&g_standby_calls, 1, __ATOMIC_RELEASE); return 0; }
 static int hw_model(char *out) { snprintf(out, 256, "CFI-2000"); return 0; }
 static int hw_temp(int *out) { *out = g_cpu_temp; return 0; }
 static int hw_soc(int sensor, int *out) { (void)sensor; *out = g_soc_temp; return 0; }
@@ -215,7 +239,9 @@ static void *resolver(const char *library, const char *symbol)
     if (!strcmp(symbol, "sceRegMgrGetInt")) return (void *)reg_get_int;
     if (!strcmp(symbol, "sceRegMgrSetInt")) return (void *)reg_set_int;
     if (!strcmp(symbol, "sceRegMgrGetStr")) return (void *)reg_get_str;
+    if (!strcmp(symbol, "sceRegMgrSetStr")) return (void *)reg_set_str;
     if (!strcmp(symbol, "sceRegMgrGetBin")) return (void *)reg_get_bin;
+    if (!strcmp(symbol, "sceRegMgrSetBin")) return (void *)reg_set_bin;
     if (!strcmp(symbol, "sceUserServiceInitialize")) return (void *)user_init;
     if (!strcmp(symbol, "sceUserServiceGetForegroundUser")) return (void *)user_foreground;
     if (!strcmp(symbol, "sceUserServiceGetLoginUserIdList")) return (void *)user_list;

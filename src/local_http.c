@@ -9,6 +9,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 
@@ -21,7 +22,7 @@
 #include <unistd.h>
 
 #define LOCAL_STACK (1024 * 1024)
-#define LOCAL_WORKERS 8
+#define LOCAL_WORKERS 12
 #define LOCAL_BACKLOG 16
 #define LOCAL_POLL_MS 200
 #define LOCAL_STOP_WAIT_TICKS 300
@@ -74,18 +75,26 @@ static void start_worker(int fd)
     pthread_t thread;
     int result, on = 1;
 
-    if (!connection || g_workers >= LOCAL_WORKERS) {
+    if (!connection) {
+        close(fd);
+        return;
+    }
+    pthread_mutex_lock(&g_lock);
+    if (g_workers >= LOCAL_WORKERS) {
+        pthread_mutex_unlock(&g_lock);
         free(connection);
         close(fd);
         return;
     }
+    g_workers++;
+    pthread_mutex_unlock(&g_lock);
     /* A browser that goes away must not raise SIGPIPE, and one that stalls must not hold a worker. */
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
     connection->backend = g_backend;
     connection->fd = fd;
-    add_worker(1);
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, LOCAL_STACK);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -155,12 +164,15 @@ int local_http_start(const struct http_backend *backend, uint16_t port, int ever
     address.sin_addr.s_addr = htonl(every_address ? INADDR_ANY : INADDR_LOOPBACK);
 #endif
     if (bind(g_listener, (struct sockaddr *)&address, sizeof address) != 0 || listen(g_listener, LOCAL_BACKLOG) != 0) {
+        int saved = errno;
+
         close(g_listener);
         g_listener = -1;
+        errno = saved;
         return -1;
     }
-    g_stop = 0;
-    g_broken = 0;
+    __atomic_store_n(&g_stop, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_broken, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_running, 1, __ATOMIC_RELAXED);
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -168,7 +180,7 @@ int local_http_start(const struct http_backend *backend, uint16_t port, int ever
     pthread_attr_destroy(&attr);
     if (result) {
         close(g_listener);
-        g_running = 0;
+        __atomic_store_n(&g_running, 0, __ATOMIC_RELAXED);
     }
     g_listener = -1;                    /* the accept thread owns it now */
     return result ? -1 : 0;

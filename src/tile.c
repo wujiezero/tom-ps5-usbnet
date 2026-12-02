@@ -124,12 +124,24 @@ static int make_parents(const char *dir)
 
 static int write_file(const char *path, const void *data, size_t length)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666), ok;
+    const uint8_t *p = data;
+    size_t left = length;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666), ok = 0;
 
     if (fd < 0) return -1;
-    ok = write(fd, data, length) == (ssize_t)length;
-    close(fd);
-    return ok ? 0 : -1;
+    while (left > 0) {
+        ssize_t n = write(fd, p, left);
+
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            ok = -1;
+            break;
+        }
+        p += (size_t)n;
+        left -= (size_t)n;
+    }
+    if (close(fd) != 0) ok = -1;
+    return ok;
 }
 
 static int write_in(const char *dir, const char *name, const void *data, size_t length)
@@ -196,11 +208,6 @@ static void step(const char *what)
     checkpoint();
 }
 
-static void *appinst_symbol(const char *name)
-{
-    return dlsym(RTLD_DEFAULT, name);
-}
-
 static int registered(void)
 {
     return access(REGISTERED_MARK, F_OK) == 0;
@@ -247,6 +254,10 @@ static void *install_thread(void *unused)
     step("binding the folder");
     failure = bind_folder();
     if (failure) {
+        if (!again) {
+            remove_tree(USER_APP, 0);
+            remove_tree(APPMETA, 0);
+        }
         say("tile: bind failed at %s: errno %d", failure, errno);
         set_state("failed", failure);
         return NULL;
@@ -257,6 +268,10 @@ static void *install_thread(void *unused)
     }
     if (failure) {
         unmount(MOUNT_POINT, MNT_FORCE);
+        if (!again) {
+            remove_tree(USER_APP, 0);
+            remove_tree(APPMETA, 0);
+        }
         say("tile: %s", failure);
         set_state("failed", failure);
         return NULL;
@@ -294,41 +309,40 @@ void tile_resume(void)
     else say("tile: not registered; the page's button adds it");
 }
 
-/* Sony's uninstall takes the ShellCore identity, for the one call and no longer: a
- * process that keeps it was seen to black-screen the console. */
 static int uninstall(void)
 {
-    uninstall_fn remove_title = (uninstall_fn)appinst_symbol("sceAppInstUtilAppUnInstall");
-    init_fn initialize = (init_fn)appinst_symbol("sceAppInstUtilInitialize");
-    pid_t pid = getpid();
-    uint64_t saved;
-    int result, attempt;
+    uint32_t rc = 0;
+    int result;
 
-    if (!remove_title) {
+    step("calling uninstall");
+    result = apps_uninstall(TITLE, &rc);
+    if (result == -2) {
         say("tile: no uninstall function");
         return -1;
     }
-    sony_lock();
-    if (initialize) initialize();
-    step("calling uninstall");
-    saved = kernel_get_ucred_authid(pid);
-    if (saved) kernel_set_ucred_authid(pid, SHELLCORE_AUTHID);
-    result = remove_title(TITLE, NULL, NULL);
-    if (saved)
-        for (attempt = 0; attempt < 3 && kernel_get_ucred_authid(pid) != saved; attempt++) kernel_set_ucred_authid(pid, saved);
-    usleep(SONY_SETTLE_US);
-    sony_unlock();
-    say("tile: uninstall returned %#x", (unsigned)result);
-    return result;
+    say("tile: uninstall returned %#x", (unsigned)rc);
+    return result == 0 ? 0 : -1;
 }
 
 int tile_remove(void)
 {
     int result;
 
+    if (!g_elevated) {
+        say("tile: remove skipped, this process has no rights for it");
+        set_state("failed", "no_rights");
+        return -1;
+    }
+    pthread_mutex_lock(&g_lock);
+    if (!strcmp(g_state, "working")) {
+        pthread_mutex_unlock(&g_lock);
+        return -1;
+    }
+    snprintf(g_state, sizeof g_state, "working");
+    g_error[0] = 0;
+    pthread_mutex_unlock(&g_lock);
     say("tile: removing");
     checkpoint();
-    set_state("working", "");
     if (bound() && unmount(MOUNT_POINT, 0) != 0 && unmount(MOUNT_POINT, MNT_FORCE) != 0) {
         say("tile: unbind failed: errno %d", errno);
         set_state("failed", "unbind");

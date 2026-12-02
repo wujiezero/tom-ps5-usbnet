@@ -15,16 +15,22 @@
 #ifdef CRASH_TESTING
 #define FAULT_INSTRUCTION(state) ((void)(state), 0UL)   /* the field's name differs off FreeBSD */
 #else
-#define FAULT_INSTRUCTION(state) ((unsigned long)(state)->uc_mcontext.mc_rip)
+#define FAULT_INSTRUCTION(state) ((state) ? (unsigned long)(state)->uc_mcontext.mc_rip : 0UL)
 #endif
 
-static void catch_signal(int signo);
-
 static const char *volatile g_stage = "start";
+static void (*volatile g_on_stop)(void);
+static volatile sig_atomic_t g_stop_count;
+static __thread volatile sig_atomic_t g_in_fatal;
 
 void crash_stage(const char *what)
 {
     g_stage = what;
+}
+
+void crash_set_stop(void (*on_stop)(void))
+{
+    g_on_stop = on_stop;
 }
 
 /* src/hw.c's strong override arms a per-thread recovery point around the Sony
@@ -41,12 +47,28 @@ static void fatal(int signo, siginfo_t *info, void *context)
 {
     const ucontext_t *state = context;
 
-    /* An armed hardware getter faulted: reinstall this handler (SA_RESETHAND has
-     * already reset it) inside hw_guard_try_recover and jump back; the field reads
-     * as unavailable instead of the process dying. Never returns when armed. */
-    (void)hw_guard_try_recover(signo, catch_signal);
+    /* An armed hardware getter faulted: jump back without disarming the handler
+     * (no SA_RESETHAND window), so concurrent callers stay protected. */
+    (void)hw_guard_try_recover(signo, NULL);
+    if (g_in_fatal) _exit(3);
+    g_in_fatal = 1;
+    signal(signo, SIG_DFL);
     say("fatal signal %d: instruction %#lx, address %p, this ELF's handler at %p, last step: %s", signo,
-        FAULT_INSTRUCTION(state), info->si_addr, (void *)fatal, g_stage);
+        FAULT_INSTRUCTION(state), info ? info->si_addr : NULL, (void *)fatal, g_stage);
+    checkpoint();
+    _exit(3);
+}
+
+static void handle_stop(int signo)
+{
+    void (*fn)(void) = g_on_stop;
+
+    if (fn && ++g_stop_count == 1) {
+        fn();
+        return;
+    }
+    signal(signo, SIG_DFL);
+    say("signal %d: stopping immediately, last step: %s", signo, g_stage);
     checkpoint();
     _exit(3);
 }
@@ -57,17 +79,29 @@ static void catch_signal(int signo)
 
     memset(&action, 0, sizeof action);
     action.sa_sigaction = fatal;
-    action.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    sigaction(signo, &action, NULL);
+}
+
+static void catch_stop(int signo)
+{
+    struct sigaction action;
+
+    memset(&action, 0, sizeof action);
+    action.sa_handler = handle_stop;
     sigemptyset(&action.sa_mask);
     sigaction(signo, &action, NULL);
 }
 
 void crash_log_start(void)
 {
-    static const int fatal_signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGSYS, SIGTERM, SIGHUP};
+    static const int fatal_signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGSYS};
+    static const int stop_signals[] = {SIGTERM, SIGHUP};
     size_t i;
 
     for (i = 0; i < sizeof fatal_signals / sizeof fatal_signals[0]; i++) catch_signal(fatal_signals[i]);
+    for (i = 0; i < sizeof stop_signals / sizeof stop_signals[0]; i++) catch_stop(stop_signals[i]);
     /* A browser that goes away must end a write, not the process. */
     signal(SIGPIPE, SIG_IGN);
 }

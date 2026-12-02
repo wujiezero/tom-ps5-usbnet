@@ -67,7 +67,8 @@ int fwd_lwip_wait(const int *fds, int count, int timeout_ms, int *ready)
         ready[i] = 0;
     }
     result = poll(wait, (nfds_t)i, timeout_ms);
-    for (i = 0; result > 0 && i < count && i < 64; i++) ready[i] = (wait[i].revents & (POLLIN | POLLERR)) != 0;
+    for (i = 0; result > 0 && i < count && i < 64; i++)
+        ready[i] = ((wait[i].revents & POLLIN) ? 1 : 0) | ((wait[i].revents & (POLLERR | POLLNVAL)) ? 2 : 0);
     return result;
 }
 

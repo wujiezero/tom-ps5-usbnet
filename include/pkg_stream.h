@@ -39,6 +39,10 @@ int pkg_stream_pull_need(struct pkg_stream *st, uint64_t *req_id, uint64_t *offs
  * stale/stopped, in which case caller still owns `data`). */
 int pkg_stream_pull_give(struct pkg_stream *st, uint64_t req_id, uint8_t *data, size_t len);
 
+/* Moves any PULL_INFLIGHT browser slots back to PULL_NEEDED with fresh request IDs so a
+ * freshly reattached tab can resume immediately without waiting for timeout. */
+void pkg_stream_pull_requeue(struct pkg_stream *st);
+
 /* Writes http://127.0.0.1:<port>/pkg/<token>/package.pkg into `out`. */
 void pkg_stream_url(const struct pkg_stream *st, char *out, size_t capacity);
 

@@ -5,6 +5,7 @@
 #include "apps.h"
 #include "hw.h"
 #include "pkg_install.h"
+#include "profile.h"
 #include "rp_pin.h"
 #include "sony.h"
 
@@ -172,16 +173,23 @@ static int stream_file(struct http_stream *stream, const char *logical)
     snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %" PRIu64
         "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", (uint64_t)st.st_size);
     if (http_write_all(stream, head, strlen(head)) == 0) {
+        uint64_t left = (uint64_t)st.st_size;
+
         result = 0;
-        for (;;) {
-            ssize_t n = read(fd, buf, sizeof buf);
+        while (left > 0) {
+            size_t want = left < sizeof buf ? (size_t)left : sizeof buf;
+            ssize_t n = read(fd, buf, want);
 
             if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
+            if (n <= 0) {
+                result = -1;
+                break;
+            }
             if (http_write_all(stream, buf, (size_t)n) != 0) {
                 result = -1;
                 break;
             }
+            left -= (uint64_t)n;
         }
     }
     close(fd);
@@ -361,6 +369,7 @@ static int saves_delete(const struct http_request *r, struct http_stream *stream
 /* ---- standby ------------------------------------------------------------------ */
 
 typedef int (*standby_fn)(void);
+static int g_standby_pending;
 
 static void *standby_thread(void *arg)
 {
@@ -370,18 +379,26 @@ static void *standby_thread(void *arg)
     sony_lock();
     (void)enter();
     sony_unlock();
+    __atomic_store_n(&g_standby_pending, 0, __ATOMIC_RELEASE);
     return NULL;
 }
 
 static int standby(struct http_stream *stream)
 {
     standby_fn enter = (standby_fn)sony_sym("libSceSystemService.sprx", "sceSystemStateMgrEnterStandby");
+    pthread_attr_t attr;
     pthread_t thread;
     int result;
 
     if (!enter) return mgmt_error(stream, 501, "unavailable", "");
+    if (__atomic_exchange_n(&g_standby_pending, 1, __ATOMIC_ACQ_REL)) return mgmt_error(stream, 409, "job_running", "");
     result = http_respond(stream, 200, "application/json", "{}");
-    if (pthread_create(&thread, NULL, standby_thread, (void *)enter) == 0) pthread_detach(thread);
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 1024 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&thread, &attr, standby_thread, (void *)enter) != 0)
+        __atomic_store_n(&g_standby_pending, 0, __ATOMIC_RELEASE);
+    pthread_attr_destroy(&attr);
     return result;
 }
 
@@ -397,6 +414,8 @@ int mgmt_route(const struct http_request *r, struct http_stream *stream)
     result = hw_route(r, stream);
     if (result != HTTP_NOT_MINE) return result;
     result = rp_pin_route(r, stream);
+    if (result != HTTP_NOT_MINE) return result;
+    result = profile_route(r, stream);
     if (result != HTTP_NOT_MINE) return result;
     if (!strcmp(r->path, "/mgmt/pkg/install") && !strcmp(r->method, "POST")) return pkg_install_url_route(r, stream);
     return HTTP_NOT_MINE;

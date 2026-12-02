@@ -5,29 +5,42 @@
  * refused with EINVAL. The console's own stack gets every call as it came. */
 #include "smb_net.h"
 
+#include <arpa/inet.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-static int g_lwip;
+/* Thread-local stack selector so concurrent SMB connects never interfere with one another. */
+static __thread int g_lwip;
+
+#define MAX_LWIP_AI 32
+struct smb_ai_block {
+    struct addrinfo ai;
+    struct sockaddr_in sa;
+};
+static pthread_mutex_t g_ai_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct addrinfo *g_ai_slots[MAX_LWIP_AI];
 
 void smb_net_use_lwip(int on)
 {
-    __atomic_store_n(&g_lwip, on, __ATOMIC_RELAXED);
+    g_lwip = on;
 }
 
 int smb_net_lwip(void)
 {
-    return __atomic_load_n(&g_lwip, __ATOMIC_RELAXED);
+    return g_lwip;
 }
 
 static int on_lwip(int fd)
@@ -136,4 +149,71 @@ ssize_t smb_readv(int fd, const struct iovec *iov, int count)
 ssize_t smb_writev(int fd, const struct iovec *iov, int count)
 {
     return on_lwip(fd) ? (ssize_t)smb_lwip_writev(fd - SMB_LWIP_BASE, iov, count) : writev(fd, iov, count);
+}
+
+int smb_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
+{
+    struct in_addr in;
+    uint32_t addr_be = 0;
+    unsigned long port = 445;
+    int resolved = 0, slot = -1, i;
+    struct smb_ai_block *blk;
+
+    if (!smb_net_lwip() || !node) return getaddrinfo(node, service, hints, res);
+    if (service && service[0]) {
+        char *end = NULL;
+
+        port = strtoul(service, &end, 10);
+        if (!end || *end != 0 || port == 0 || port > 65535) return EAI_SERVICE;
+    }
+    if (inet_pton(AF_INET, node, &in) == 1) {
+        addr_be = in.s_addr;
+        resolved = 1;
+    } else if (smb_lwip_resolve(node, &addr_be) == 0) {
+        resolved = 1;
+    }
+    if (!resolved) return getaddrinfo(node, service, hints, res);
+    blk = calloc(1, sizeof *blk);
+    if (!blk) return EAI_MEMORY;
+    blk->sa.sin_family = AF_INET;
+    blk->sa.sin_port = htons((uint16_t)port);
+    blk->sa.sin_addr.s_addr = addr_be;
+    blk->ai.ai_family = AF_INET;
+    blk->ai.ai_socktype = SOCK_STREAM;
+    blk->ai.ai_protocol = IPPROTO_TCP;
+    blk->ai.ai_addrlen = sizeof blk->sa;
+    blk->ai.ai_addr = (struct sockaddr *)&blk->sa;
+    pthread_mutex_lock(&g_ai_lock);
+    for (i = 0; i < MAX_LWIP_AI; i++) {
+        if (!g_ai_slots[i]) {
+            g_ai_slots[i] = &blk->ai;
+            slot = i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ai_lock);
+    if (slot < 0) {
+        free(blk);
+        return getaddrinfo(node, service, hints, res);
+    }
+    *res = &blk->ai;
+    return 0;
+}
+
+void smb_freeaddrinfo(struct addrinfo *res)
+{
+    int i, mine = 0;
+
+    if (!res) return;
+    pthread_mutex_lock(&g_ai_lock);
+    for (i = 0; i < MAX_LWIP_AI; i++) {
+        if (g_ai_slots[i] == res) {
+            g_ai_slots[i] = NULL;
+            mine = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ai_lock);
+    if (mine) free(res);
+    else freeaddrinfo(res);
 }

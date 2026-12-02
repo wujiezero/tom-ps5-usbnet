@@ -8,6 +8,7 @@ A build alone is not evidence that it runs.
 """
 # SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import re
@@ -22,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ["src/main.c", "src/adapter.c", "src/log.c", "src/vendor.c", "src/vendor_regs.c", "src/net.c", "src/http_server.c",
            "src/app_assets.c", "src/files.c", "src/tile.c", "src/crash.c", "src/local_http.c", "src/ncm.c", "src/rtl.c", "src/smb.c", "src/smb_client.c", "src/smb_net.c",
            "src/smb_lwip.c", "src/secret.c", "src/forward.c", "src/forward_lwip.c", "src/pkg_stream.c", "src/pkg_install.c", "src/pkg_appinst.c", "src/http_fetch.c", "src/sony.c", "src/mgmt.c", "src/apps.c",
-           "src/hw.c", "src/mp1_clock.c", "src/rp_pin.c", "port/sys_arch.c"]
+           "src/hw.c", "src/mp1_clock.c", "src/rp_pin.c", "src/profile.c", "port/sys_arch.c"]
 LWIP_DIRECTORIES = ["third_party/lwip/src/core", "third_party/lwip/src/core/ipv4", "third_party/lwip/src/api"]
 FLAGS = ["-DUN_COND_REALTIME", "-Iport", "-Ithird_party/lwip/src/include"]
 # libsmb2 is third-party: no -Werror. Its socket calls go to src/smb_net.c (include/smb_sock.h).
@@ -72,9 +73,67 @@ def run(command, env):
     return result
 
 
-def build_crt(zig_bin, zig_include, sdk, directory, environment):
-    """Every crt source, joined with a relocatable link."""
-    directory.mkdir()
+def parse_depfile(dep_path):
+    """Parse a Makefile-style .d file produced by clang -MMD -MF."""
+    text = dep_path.read_text()
+    text = text.replace("\\\n", " ")
+    colon = text.find(":")
+    if colon < 0:
+        return []
+    tokens = []
+    cur = []
+    escaped = False
+    for ch in text[colon + 1:]:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch.isspace():
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
+
+
+def object_up_to_date(target, dep_path, cmd_path, command_key):
+    if not target.is_file() or not dep_path.is_file() or not cmd_path.is_file():
+        return False
+    if cmd_path.read_text() != command_key:
+        return False
+    obj_mtime = target.stat().st_mtime
+    deps = parse_depfile(dep_path)
+    if not deps:
+        return False
+    for dep in deps:
+        p = Path(dep)
+        if not p.is_absolute():
+            p = ROOT / p
+        if not p.is_file() or p.stat().st_mtime > obj_mtime:
+            return False
+    return True
+
+
+def compile_one(command, target, environment):
+    dep_path = target.with_suffix(".d")
+    cmd_path = target.with_suffix(".cmd")
+    full_cmd = command + ["-MMD", "-MF", str(dep_path)]
+    key = json.dumps(full_cmd)
+    if object_up_to_date(target, dep_path, cmd_path, key):
+        return False
+    run(full_cmd, environment)
+    cmd_path.write_text(key)
+    return True
+
+
+def build_crt(zig_bin, zig_include, sdk, directory, environment, jobs):
+    """Every crt source, joined with a relocatable link (incremental & parallel)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    tasks = []
     objects = []
     for name in CRT_NAMES:
         source = CRT_DIR / (name + ".c")
@@ -83,12 +142,16 @@ def build_crt(zig_bin, zig_include, sdk, directory, environment):
             source = CRT_DIR / (name + ".S")
             extra = ["-masm=intel"]
         target = directory / (name + ".o")
-        run([zig_bin, "clang", "-c"] + CRT_FLAGS + extra +
-            ["-isystem", zig_include, "-isystem", str(sdk / "target/include"),
-             "-o", str(target), str(source)], environment)
-        objects.append(str(target))
+        cmd = ([zig_bin, "clang", "-c"] + CRT_FLAGS + extra +
+               ["-isystem", zig_include, "-isystem", str(sdk / "target/include"),
+                "-o", str(target), str(source)])
+        tasks.append((cmd, target))
+        objects.append(target)
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        rebuilt = any(pool.map(lambda item: compile_one(item[0], item[1], environment), tasks))
     crt = directory / "crt1.o"
-    run([zig_bin, "ld.lld", "-m", "elf_x86_64", "-r", "-o", str(crt)] + objects, environment)
+    if rebuilt or not crt.is_file() or any(obj.stat().st_mtime > crt.stat().st_mtime for obj in objects):
+        run([zig_bin, "ld.lld", "-m", "elf_x86_64", "-r", "-o", str(crt)] + [str(o) for o in objects], environment)
     return crt
 
 
@@ -176,6 +239,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", default=None)
     parser.add_argument("--port", type=int, default=None, help="TILE_PORT override for a side-by-side test build")
+    parser.add_argument("--clean", action="store_true", help="discard cached object files before compiling")
+    parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4, help="parallel compile jobs")
     args = parser.parse_args()
 
     zig = pinned_input("zig", ".cache/zig-0.14.1", "39f3dc5e79c22088ce878edc821dedb4ca5a1cd9f5ef915e9b3cc3053e8faefa")
@@ -186,9 +251,9 @@ def main():
     output = Path(args.output or ROOT / "build-ps5" / OUTPUT).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     objects = output.parent / "obj"
-    if objects.exists():
+    if args.clean and objects.exists():
         shutil.rmtree(objects)
-    objects.mkdir()
+    objects.mkdir(exist_ok=True)
 
     environment = dict(os.environ)
     environment["ZIG_GLOBAL_CACHE_DIR"] = str((ROOT / ".cache/zig-global-cache").resolve())
@@ -196,26 +261,38 @@ def main():
     zig_bin = str(zig / "zig")
     zig_include = str(zig / "lib/include")
 
-    compiled = []
-    sources = [(source, ["-Wall", "-Wextra", "-Werror", "-Ithird_party/libsmb2/include", "-Ithird_party/libsmb2/lib"]) for source in SOURCES]
+    sources = []
+    for source in SOURCES:
+        src_flags = ["-Wall", "-Wextra", "-Werror", "-Ithird_party/libsmb2/include", "-Ithird_party/libsmb2/lib"]
+        if source == "src/ncm.c":
+            src_flags.append("-DNCM_DESC_ONLY")
+        sources.append((source, src_flags))
     pinned_input("lwip", "third_party/lwip", "85a09ebe68c260d4876e800220588e5a0b624266c994cc25da978210c2813f14")
     for directory in LWIP_DIRECTORIES:
         sources += [(str(path.relative_to(ROOT)), []) for path in sorted((ROOT / directory).glob("*.c"))]
     sources.append(("third_party/lwip/src/netif/ethernet.c", []))
     # Both libsmb2 and lwIP have an init.c: libsmb2's objects get a prefix.
     sources += [(str(path.relative_to(ROOT)), SMB2_FLAGS) for path in sorted((ROOT / "third_party/libsmb2/lib").glob("*.c"))]
+
+    tasks = []
+    compiled = []
+    extra_flags = [f"-DTILE_PORT={args.port}"] if args.port else []
     for source, warnings in sources:
         prefix = "smb2-" if source.startswith("third_party/libsmb2/") else ""
         result = objects / (prefix + Path(source).stem + ".o")
-        extra_flags = [f"-DTILE_PORT={args.port}"] if args.port else []
-        run([zig_bin, "clang", "-target", "x86_64-sie-ps5", "-O2", "-fPIC",
-             "-fvisibility-nodllstorageclass=default", "-fno-stack-protector", "-fno-plt",
-             "-femulated-tls", f"-ffile-prefix-map={ROOT}=."] + warnings + ["-Iinclude"] + FLAGS + extra_flags +
-            ["-isystem", zig_include, "-isystem", str(sdk / "target/include"),
-             "-c", str(ROOT / source), "-o", str(result)], environment)
+        cmd = ([zig_bin, "clang", "-target", "x86_64-sie-ps5", "-O2", "-fPIC",
+                "-fvisibility-nodllstorageclass=default", "-fno-stack-protector", "-fno-plt",
+                "-femulated-tls", f"-ffile-prefix-map={ROOT}=."] + warnings + ["-Iinclude"] + FLAGS + extra_flags +
+               ["-isystem", zig_include, "-isystem", str(sdk / "target/include"),
+                "-c", str(ROOT / source), "-o", str(result)])
+        tasks.append((cmd, result))
         compiled.append(str(result))
 
-    crt = build_crt(zig_bin, zig_include, sdk, objects / "crt", environment)
+    jobs = max(1, args.jobs)
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        list(pool.map(lambda item: compile_one(item[0], item[1], environment), tasks))
+
+    crt = build_crt(zig_bin, zig_include, sdk, objects / "crt", environment, jobs)
     # prospero-lld's flags, the -z options clang's PS5 driver adds, and crt1.o after the
     # objects, so that _start does not land at address 0.
     # The _fbsd emulation sets ELFOSABI_FREEBSD, which this clang leaves out for sie-ps5.

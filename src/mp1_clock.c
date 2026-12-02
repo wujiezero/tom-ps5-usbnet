@@ -16,6 +16,25 @@ static int g_mp1_unsupported;  /* latched on the first refusal; never cleared (b
 static int g_mp1_cache_valid;
 static int64_t g_mp1_cache_ms;
 static mp1_clocks_t g_mp1_cache;
+static void (*g_mp1_log)(const char *line);
+
+__attribute__((format(printf, 1, 2)))
+static void mp1_logf(const char *fmt, ...) {
+    char line[256];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (g_mp1_log) g_mp1_log(line);
+    else fprintf(stderr, "%s\n", line);
+}
+
+void mp1_clocks_set_log(void (*log_fn)(const char *line)) {
+    pthread_mutex_lock(&mp1_lock);
+    g_mp1_log = log_fn;
+    pthread_mutex_unlock(&mp1_lock);
+}
 
 uint32_t mp1_gpu_mhz_from_table(const uint32_t words[MP1_GFX_WORDS]) {
     uint32_t v = words[MP1_GFX_MHZ_WORD];
@@ -46,8 +65,7 @@ static int mp1_get(const mp1_ops_t *ops, int fd, unsigned long req, void *buf) {
 static void mp1_latch(const char *what, int err) {
     g_mp1_unsupported = 1;
     g_mp1_cache_valid = 0;
-    fprintf(stderr, "[mp1] %s failed (errno %d); clock reads off until the helper restarts\n",
-            what, err);
+    mp1_logf("[mp1] %s failed (errno %d); clock reads off until the helper restarts", what, err);
 }
 
 /* "Not now", from the driver or the helper, as opposed to "no such thing": the SMU busy while a game
@@ -76,7 +94,7 @@ static int mp1_failed(const char *what, int err, mp1_clocks_t *out) {
         mp1_latch(what, err);
         return MP1_UNSUPPORTED;
     }
-    fprintf(stderr, "[mp1] %s: not now (errno %d); keeping the last values\n", what, err);
+    mp1_logf("[mp1] %s: not now (errno %d); keeping the last values", what, err);
     if (g_mp1_cache_valid) *out = g_mp1_cache;
     else mp1_blank(out, MP1_OK);
     return MP1_OK;
@@ -122,8 +140,8 @@ int mp1_clocks_read(const mp1_ops_t *ops, mp1_clocks_t *out) {
     for (int i = MP1_GFX_WORDS; i < MP1_GFX_BUF_WORDS; i++) {
         if (words[i] != 0) {
             ops->close_fd(ops->ctx, fd);
-            fprintf(stderr, "[mp1] GFX read wrote past %d bytes (word %d = 0x%08x)\n",
-                    MP1_GFX_WORDS * 4, i, (unsigned)words[i]);
+            mp1_logf("[mp1] GFX read wrote past %d bytes (word %d = 0x%08x)",
+                     MP1_GFX_WORDS * 4, i, (unsigned)words[i]);
             mp1_latch("GFX clock read size", 0);
             pthread_mutex_unlock(&mp1_lock);
             return MP1_UNSUPPORTED;

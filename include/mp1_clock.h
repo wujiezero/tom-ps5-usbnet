@@ -88,5 +88,7 @@ int mp1_clocks_format(const mp1_clocks_t *c, int debug, char *out, size_t cap);
 
 /* Host tests only: forget the cache and the latch. */
 void mp1_clocks_reset(void);
+/* Optional log sink for diagnostics (defaults to stderr when NULL). */
+void mp1_clocks_set_log(void (*log_fn)(const char *line));
 
 #endif /* TOM_PS5_USBNET_MP1_CLOCK_H */

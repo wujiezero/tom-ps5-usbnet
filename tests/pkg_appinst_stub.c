@@ -310,7 +310,7 @@ fail_close:
     close(fd);
 fail_err:
     pthread_mutex_lock(&g_stub.lock);
-    if (!g_stub.stop) {
+    if (!__atomic_load_n(&g_stub.stop, __ATOMIC_ACQUIRE)) {
         g_stub.status.state = PKG_STATE_ERROR;
         g_stub.status.error_code = pkg_stub_error ? pkg_stub_error : 0x80990001u;
     }
@@ -325,7 +325,7 @@ static void join_previous(void)
 
     pthread_mutex_lock(&g_stub.lock);
     if (g_stub.started) {
-        g_stub.stop = 1;
+        __atomic_store_n(&g_stub.stop, 1, __ATOMIC_RELEASE);
         thr = g_stub.thread;
         g_stub.started = 0;
         need = 1;
@@ -334,9 +334,13 @@ static void join_previous(void)
     if (need) pthread_join(thr, NULL);
 }
 
+static pthread_once_t g_atexit_once = PTHREAD_ONCE_INIT;
+static void register_atexit(void) { atexit(join_previous); }
+
 const char *pkg_appinst_start(const char *uri, const char *content_name, char *out_content_id, size_t out_cap, uint32_t *out_err)
 {
     (void)content_name;
+    pthread_once(&g_atexit_once, register_atexit);
     join_previous();
     if (out_content_id && out_cap) out_content_id[0] = 0;
     if (out_err) *out_err = 0;
@@ -348,7 +352,7 @@ const char *pkg_appinst_start(const char *uri, const char *content_name, char *o
     }
     pthread_mutex_lock(&g_stub.lock);
     memset(&g_stub.status, 0, sizeof g_stub.status);
-    g_stub.stop = 0;
+    __atomic_store_n(&g_stub.stop, 0, __ATOMIC_RELEASE);
     g_stub.active = 1;
     g_stub.status.state = PKG_STATE_TRANSFERRING;
     snprintf(g_stub.url, sizeof g_stub.url, "%s", uri ? uri : "");

@@ -7,7 +7,9 @@
 #include <ps5/kernel.h>
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -16,6 +18,7 @@
 
 #define LOG_FILE APP_DIR "/log.txt"
 #define OLD_LOG_FILE APP_DIR "/log.old.txt"
+#define LOG_MAX_BYTES (2u * 1024u * 1024u)
 
 typedef struct {
     char reserved[45];
@@ -23,8 +26,19 @@ typedef struct {
 } notify_request;
 typedef int (*notify_fn)(int, notify_request *, size_t, int);
 
+static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_log = -1;
+static size_t g_log_bytes;
 static long long g_started_ms;
+static __thread int g_in_log;
+
+static pthread_once_t g_notify_once = PTHREAD_ONCE_INIT;
+static notify_fn g_notify_fn;
+
+static void resolve_notify(void)
+{
+    g_notify_fn = (notify_fn)dlsym(RTLD_DEFAULT, "sceKernelSendNotificationRequest");
+}
 
 static long long monotonic_ms(void)
 {
@@ -49,6 +63,7 @@ static void write_all(int fd, const char *data, size_t left)
     while (left) {
         ssize_t n = write(fd, data, left);
 
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return;
         data += n;
         left -= (size_t)n;
@@ -65,6 +80,18 @@ static size_t format_line(char *line, size_t capacity, const char *fmt, va_list 
     return (size_t)n;
 }
 
+/* Caller holds g_log_lock. */
+static void rotate_locked(void)
+{
+    if (g_log >= 0) {
+        close(g_log);
+        g_log = -1;
+    }
+    rename(LOG_FILE, OLD_LOG_FILE);
+    g_log = open(LOG_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0666);
+    g_log_bytes = 0;
+}
+
 void say(const char *fmt, ...)
 {
     char line[512];
@@ -75,8 +102,24 @@ void say(const char *fmt, ...)
     va_start(ap, fmt);
     n += format_line(line + n, sizeof line - n, fmt, ap);
     va_end(ap);
+    if (g_in_log) {
+        /* Re-entered from a fatal signal handler on the same thread: never deadlock. */
+        write_all(1, line, n);
+        if (g_log >= 0) write_all(g_log, line, n);
+        return;
+    }
+    pthread_mutex_lock(&g_log_lock);
+    g_in_log = 1;
     write_all(1, line, n);
-    if (g_log >= 0) write_all(g_log, line, n);
+    if (g_log >= 0) {
+        if (g_log_bytes + n > LOG_MAX_BYTES) rotate_locked();
+        if (g_log >= 0) {
+            write_all(g_log, line, n);
+            g_log_bytes += n;
+        }
+    }
+    g_in_log = 0;
+    pthread_mutex_unlock(&g_log_lock);
 }
 
 void console_line(const char *fmt, ...)
@@ -93,25 +136,26 @@ void console_line(const char *fmt, ...)
 
 void checkpoint(void)
 {
+    if (g_in_log) {
+        if (g_log >= 0) fsync(g_log);
+        return;
+    }
+    pthread_mutex_lock(&g_log_lock);
     if (g_log >= 0) fsync(g_log);
+    pthread_mutex_unlock(&g_log_lock);
 }
 
 /* Resolved at run time: a missing symbol at link level stops a payload before main(),
  * and a notification is not worth that. */
 void notify(const char *text)
 {
-    static notify_fn request_notification;
-    static int resolved;
     notify_request request;
 
-    if (!resolved) {
-        resolved = 1;
-        request_notification = (notify_fn)dlsym(RTLD_DEFAULT, "sceKernelSendNotificationRequest");
-    }
-    if (!request_notification) return;
+    pthread_once(&g_notify_once, resolve_notify);
+    if (!g_notify_fn) return;
     memset(&request, 0, sizeof request);
     snprintf(request.message, sizeof request.message, APP_NAME ": %s", text);
-    request_notification(0, &request, sizeof request, 0);
+    g_notify_fn(0, &request, sizeof request, 0);
 }
 
 void log_firmware(void)
@@ -128,15 +172,22 @@ void log_firmware(void)
 
 int log_open(void)
 {
+    int ok;
+
+    pthread_mutex_lock(&g_log_lock);
     g_started_ms = monotonic_ms();
     mkdir(APP_DIR, 0777);
-    rename(LOG_FILE, OLD_LOG_FILE);
-    g_log = open(LOG_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    return g_log >= 0 ? 0 : -1;
+    rotate_locked();
+    ok = g_log >= 0 ? 0 : -1;
+    pthread_mutex_unlock(&g_log_lock);
+    return ok;
 }
 
 void log_close(void)
 {
+    pthread_mutex_lock(&g_log_lock);
     if (g_log >= 0) close(g_log);
     g_log = -1;
+    g_log_bytes = 0;
+    pthread_mutex_unlock(&g_log_lock);
 }

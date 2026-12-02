@@ -646,6 +646,35 @@ static void test_browser_streaming(void)
         free(body);
     }
 
+    /* Abandoned PULL_INFLIGHT chunk recovered immediately via POST /pkg/browser/resume */
+    {
+        char *need_body = NULL;
+
+        pkg_stub_mode = 0;
+        pkg_stub_delay_ms = 0;
+        pkg_stub_verified_bytes = 0;
+        pkg_stub_hash = 0;
+        CHECK(fs_request_bin("POST", target, hdr, sizeof hdr, &body) == 200);
+        free(body);
+        /* Poll /pkg/browser/need until we claim an in-flight chunk, then drop it without posting /chunk */
+        for (;;) {
+            CHECK(fs_request("GET", "/pkg/browser/need", NULL, &need_body) == 200);
+            if (strstr(need_body, "\"req\":")) {
+                free(need_body);
+                break;
+            }
+            free(need_body);
+        }
+        /* Requeue in-flight slots as the refreshed browser page does, then finish with a fresh worker */
+        CHECK(fs_request("POST", "/pkg/browser/resume", "", &body) == 200);
+        free(body);
+        CHECK(pthread_create(&p1, NULL, browser_pull_worker, &arg) == 0);
+        wait_job("\"state\":\"done\"");
+        pthread_join(p1, NULL);
+        CHECK(pkg_stub_verified_bytes == 200 * 1024);
+        CHECK(pkg_stub_hash == expected_hash);
+    }
+
     /* Cancel mid-transfer */
     pkg_stub_delay_ms = 40;
     CHECK(fs_request_bin("POST", target, hdr, sizeof hdr, &body) == 200);

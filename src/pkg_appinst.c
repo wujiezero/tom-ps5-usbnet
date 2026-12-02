@@ -91,7 +91,7 @@ static void ensure_init(void)
 
     pthread_mutex_lock(&g_init_lock);
     if (!g_initialized) {
-        init_fn = (appinst_init_fn)dlsym(RTLD_DEFAULT, "sceAppInstUtilInitialize");
+        init_fn = (appinst_init_fn)sony_sym(NULL, "sceAppInstUtilInitialize");
         if (init_fn) {
             int rc = init_fn();
 
@@ -112,7 +112,7 @@ const char *pkg_appinst_start(const char *uri, const char *content_name, char *o
 
     if (out_content_id && out_cap) out_content_id[0] = 0;
     if (out_err) *out_err = 0;
-    install_fn = (appinst_install_pkg_fn)dlsym(RTLD_DEFAULT, "sceAppInstUtilInstallByPackage");
+    install_fn = (appinst_install_pkg_fn)sony_sym(NULL, "sceAppInstUtilInstallByPackage");
     if (!install_fn) {
         say("pkg: sceAppInstUtilInstallByPackage missing");
         return "no_install_api";
@@ -166,13 +166,13 @@ int pkg_appinst_poll(const char *content_id, struct pkg_appinst_status *out)
     int rc;
 
     if (!content_id || !content_id[0] || !out) return -1;
-    status_fn = (appinst_get_status_fn)dlsym(RTLD_DEFAULT, "sceAppInstUtilGetInstallStatus");
-    if (!logged_first) {
+    status_fn = (appinst_get_status_fn)sony_sym(NULL, "sceAppInstUtilGetInstallStatus");
+    if (!__atomic_load_n(&logged_first, __ATOMIC_RELAXED)) {
         say("pkg: poll status_fn %s", status_fn ? "found" : "missing");
         checkpoint();
     }
     if (!status_fn) {
-        logged_first = 1;
+        __atomic_store_n(&logged_first, 1, __ATOMIC_RELAXED);
         return -1;
     }
     raw = calloc(1, APPINST_STATUS_HEAP);
@@ -181,8 +181,7 @@ int pkg_appinst_poll(const char *content_id, struct pkg_appinst_status *out)
     rc = status_fn(content_id, raw);
     usleep(SONY_POST_SLEEP_US);
     sony_unlock();
-    if (!logged_first) {
-        logged_first = 1;
+    if (!__atomic_exchange_n(&logged_first, 1, __ATOMIC_RELAXED)) {
         say("pkg: poll rc=%#x dl=%" PRIu64 " total=%" PRIu64 " err=%#x", (unsigned)rc, raw->downloaded_size, raw->total_size,
             (unsigned)raw->error_info.error_code);
         checkpoint();
@@ -209,7 +208,7 @@ void pkg_appinst_cancel(const char *content_id)
     appinst_cancel_fn cancel_fn;
 
     if (!content_id || !content_id[0]) return;
-    cancel_fn = (appinst_cancel_fn)dlsym(RTLD_DEFAULT, "sceAppInstUtilCancelInstall");
+    cancel_fn = (appinst_cancel_fn)sony_sym(NULL, "sceAppInstUtilCancelInstall");
     if (cancel_fn) {
         int rc;
 

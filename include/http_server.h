@@ -33,16 +33,22 @@ struct http_backend {
     void (*stop)(void *context);
 };
 
-/* One request per connection; the caller closes the transport. */
+/* Serves one or more HTTP/1.1 requests (when the client requests keep-alive);
+ * the caller closes the transport when it returns. */
 int http_serve(const struct http_backend *backend, struct http_stream *stream);
 int http_write_all(struct http_stream *stream, const void *data, size_t length);
 int http_respond(struct http_stream *stream, int status, const char *type, const char *body);
 /* A percent-decoded query value. -1 if it is absent, too long or holds a NUL. */
 int http_query_text(const char *query, const char *key, char *out, size_t capacity);
+/* A form-urlencoded value ('+' decodes to space). Returns 0 if found and valid,
+ * 1 if absent (out set to ""), or -1 if malformed, too long, or holds a NUL. */
+int http_form_text(const char *body, const char *key, char *out, size_t capacity);
 int http_query_flag(const char *query, const char *key);
 /* 0 if it is absent or not a number. */
 uint64_t http_query_number(const char *query, const char *key);
-extern const char app_page[];
+extern const unsigned char app_page_gz[];
+extern const unsigned int app_page_gz_length;
+extern const unsigned int app_page_length;
 extern const unsigned char app_icon[];
 extern const unsigned int app_icon_length;
 #endif

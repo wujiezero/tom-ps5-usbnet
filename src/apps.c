@@ -13,6 +13,10 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 
+#ifndef MGMT_TESTING
+#include <ps5/kernel.h>
+#endif
+
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -27,6 +31,7 @@
 #define MAXP 768
 #define MAX_TITLES 2000
 #define APPINST_ALREADY 0x80990002u
+#define SHELLCORE_AUTHID 0x3800000000000010ULL
 #define APPS_STORE APP_DIR "/apps.txt"
 
 typedef int (*init_fn)(void);
@@ -116,9 +121,10 @@ static int copy_file_bytes(const char *src, const char *dst)
         close(in);
         return -1;
     }
-    while ((n = read(in, buf, sizeof buf)) > 0) {
+    while ((n = read(in, buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR)) {
         ssize_t at = 0;
 
+        if (n < 0) continue;
         while (at < n) {
             ssize_t w = write(out, buf + at, (size_t)(n - at));
 
@@ -133,7 +139,7 @@ static int copy_file_bytes(const char *src, const char *dst)
     }
     if (n < 0) ok = -1;
     close(in);
-    if (!ok && close(out) != 0) ok = -1;
+    if (close(out) != 0) ok = -1;
     if (!ok && rename(tmp, dst) != 0) ok = -1;
     if (ok) unlink(tmp);
     return ok;
@@ -189,9 +195,11 @@ void apps_remove_tree(const char *path, int depth)
     if (!d) return;
     while ((e = readdir(d)) != NULL) {
         char child[MAXP];
+        int n;
 
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        snprintf(child, sizeof child, "%s/%s", path, e->d_name);
+        n = snprintf(child, sizeof child, "%s/%s", path, e->d_name);
+        if (n < 0 || (size_t)n >= sizeof child) continue;
         apps_remove_tree(child, depth + 1);
     }
     closedir(d);
@@ -239,7 +247,6 @@ int apps_stage(const char *source_real, const char *id)
 }
 
 #ifndef MGMT_TESTING
-typedef int (*init_fn)(void);
 static int mount_type(const char *target, char *type, size_t capacity)
 {
     struct statfs fs;
@@ -391,15 +398,24 @@ int apps_uninstall(const char *id, uint32_t *rc)
 #ifndef MGMT_TESTING
     init_fn initialize = (init_fn)sony_sym(NULL, "sceAppInstUtilInitialize");
     uninstall_fn remove_title = (uninstall_fn)sony_sym(NULL, "sceAppInstUtilAppUnInstall");
-    int result;
+    pid_t pid = getpid();
+    uint64_t saved;
+    int result, attempt;
 
     if (!remove_title) {
         *rc = 0;
         return -2;
     }
+    /* Sony's uninstall requires the ShellCore authid for the call only; keeping
+     * it afterwards can black-screen the console. */
     sony_lock();
     if (initialize) (void)initialize();
+    saved = kernel_get_ucred_authid(pid);
+    if (saved) kernel_set_ucred_authid(pid, SHELLCORE_AUTHID);
     result = remove_title(id, NULL, NULL);
+    if (saved)
+        for (attempt = 0; attempt < 3 && kernel_get_ucred_authid(pid) != saved; attempt++)
+            kernel_set_ucred_authid(pid, saved);
     usleep(SONY_POST_SLEEP_US);
     sony_unlock();
     *rc = (uint32_t)result;
@@ -410,6 +426,54 @@ int apps_uninstall(const char *id, uint32_t *rc)
 }
 
 /* ---- title metadata -------------------------------------------------------- */
+
+static int parse_hex4(const char *p, uint32_t *out)
+{
+    uint32_t v = 0;
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        unsigned char h = (unsigned char)p[i];
+
+        if (!isxdigit(h)) return -1;
+        v = (v << 4) | (uint32_t)(h <= '9' ? h - '0' : (h & 0x5f) - 'A' + 10);
+    }
+    *out = v;
+    return 0;
+}
+
+static int utf8_append(char *out, size_t cap, size_t *used, uint32_t cp)
+{
+    unsigned char seq[4];
+    size_t len;
+
+    if (cp < 0x80u) {
+        seq[0] = (unsigned char)cp;
+        len = 1;
+    } else if (cp < 0x800u) {
+        seq[0] = (unsigned char)(0xC0u | (cp >> 6));
+        seq[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
+        len = 2;
+    } else if (cp < 0x10000u) {
+        seq[0] = (unsigned char)(0xE0u | (cp >> 12));
+        seq[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+        seq[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
+        len = 3;
+    } else if (cp <= 0x10FFFFu) {
+        seq[0] = (unsigned char)(0xF0u | (cp >> 18));
+        seq[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
+        seq[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+        seq[3] = (unsigned char)(0x80u | (cp & 0x3Fu));
+        len = 4;
+    } else {
+        seq[0] = '?';
+        len = 1;
+    }
+    if (*used + len >= cap) return -1;
+    memcpy(out + *used, seq, len);
+    *used += len;
+    return 0;
+}
 
 static int json_string_at(const char *p, char *out, size_t cap)
 {
@@ -425,19 +489,26 @@ static int json_string_at(const char *p, char *out, size_t cap)
             c = (unsigned char)*p++;
             if (!c) return -1;
             if (c == 'u') {
-                int v = 0, i;
+                uint32_t cp = 0;
 
-                for (i = 0; i < 4; i++) {
-                    char h = p[i];
-
-                    if (!isxdigit((unsigned char)h)) return -1;
-                    v = v * 16 + (h <= '9' ? h - '0' : (h & 0x5f) - 'A' + 10);
-                }
+                if (parse_hex4(p, &cp) != 0) return -1;
                 p += 4;
-                c = v < 0x80 ? (unsigned char)v : '?';
-            } else if (c == 'n') c = '\n';
+                if (cp >= 0xD800u && cp <= 0xDBFFu && p[0] == '\\' && p[1] == 'u') {
+                    uint32_t low = 0;
+
+                    if (parse_hex4(p + 2, &low) == 0 && low >= 0xDC00u && low <= 0xDFFFu) {
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                        p += 6;
+                    }
+                }
+                if (utf8_append(out, cap, &used, cp) != 0) return -1;
+                continue;
+            }
+            if (c == 'n') c = '\n';
             else if (c == 'r') c = '\r';
             else if (c == 't') c = '\t';
+            else if (c == 'b') c = '\b';
+            else if (c == 'f') c = '\f';
         }
         if (used + 1 >= cap) return -1;
         out[used++] = (char)c;
@@ -447,18 +518,55 @@ static int json_string_at(const char *p, char *out, size_t cap)
     return 0;
 }
 
+static const char *json_find_key_in_obj(const char *p, const char *key, int any_depth)
+{
+    size_t klen = strlen(key);
+    int depth = 0, started = 0;
+
+    if (!p) return NULL;
+    if (!any_depth) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == '{') {
+            depth = 1;
+            started = 1;
+            p++;
+        }
+    }
+    while (*p) {
+        if (*p == '"') {
+            const char *start = ++p;
+            size_t slen;
+
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) p += 2;
+                else p++;
+            }
+            if (*p != '"') return NULL;
+            slen = (size_t)(p - start);
+            p++;
+            if (any_depth || !started || depth == 1) {
+                const char *q = p;
+
+                while (*q && isspace((unsigned char)*q)) q++;
+                if (*q == ':' && slen == klen && memcmp(start, key, klen) == 0) return q + 1;
+            }
+            continue;
+        }
+        if (started) {
+            if (*p == '{') depth++;
+            else if (*p == '}' && --depth <= 0) return NULL;
+        }
+        p++;
+    }
+    return NULL;
+}
+
 static int json_field_from(const char *json, const char *key, char *out, size_t cap)
 {
-    char needle[96];
-    const char *p;
+    const char *p = json_find_key_in_obj(json, key, 0);
 
-    snprintf(needle, sizeof needle, "\"%s\"", key);
-    p = strstr(json, needle);
     if (!p) return -1;
-    p += strlen(needle);
-    while (*p && isspace((unsigned char)*p)) p++;
-    if (*p != ':') return -1;
-    return json_string_at(p + 1, out, cap);
+    return json_string_at(p, out, cap);
 }
 
 static char *read_text_file(const char *path, size_t max)
@@ -488,7 +596,8 @@ static char *read_text_file(const char *path, size_t max)
 
 static int parse_param_json(const char *path, char *id, size_t idcap, char *name, size_t namecap)
 {
-    char *buf = read_text_file(path, 1024 * 1024), *localized;
+    char *buf = read_text_file(path, 1024 * 1024);
+    const char *localized, *section;
     char lang[32] = "";
 
     if (!buf) return -1;
@@ -497,22 +606,20 @@ static int parse_param_json(const char *path, char *id, size_t idcap, char *name
         return -1;
     }
     name[0] = 0;
-    localized = strstr(buf, "\"localizedParameters\"");
+    localized = json_find_key_in_obj(buf, "localizedParameters", 0);
     (void)json_field_from(localized ? localized : buf, "defaultLanguage", lang, sizeof lang);
     if (localized && lang[0]) {
-        char needle[40];
-        const char *section;
-
-        snprintf(needle, sizeof needle, "\"%s\"", lang);
-        section = strstr(localized, needle);
+        section = json_find_key_in_obj(localized, lang, 0);
         if (section) (void)json_field_from(section, "titleName", name, namecap);
     }
     if (!name[0] && localized) {
-        const char *section = strstr(localized, "\"en-US\"");
-
+        section = json_find_key_in_obj(localized, "en-US", 0);
         if (section) (void)json_field_from(section, "titleName", name, namecap);
     }
-    if (!name[0]) (void)json_field_from(buf, "titleName", name, namecap);
+    if (!name[0]) {
+        section = json_find_key_in_obj(localized ? localized : buf, "titleName", 1);
+        if (section) (void)json_string_at(section, name, namecap);
+    }
     free(buf);
     if (!name[0]) snprintf(name, namecap, "%s", id);
     return 0;
@@ -533,12 +640,13 @@ static int parse_param_sfo(const char *path, char *id, size_t idcap, char *name,
     if (stat(path, &st) != 0 || st.st_size < 20 || st.st_size > 1024 * 1024) return -1;
     f = fopen(path, "rb");
     if (!f) return -1;
-    buf = malloc((size_t)st.st_size);
+    buf = malloc((size_t)st.st_size + 1);
     if (!buf || fread(buf, 1, (size_t)st.st_size, f) != (size_t)st.st_size) {
         free(buf);
         fclose(f);
         return -1;
     }
+    buf[st.st_size] = 0;
     fclose(f);
     if (memcmp(buf, "\0PSF", 4)) {
         free(buf);
@@ -633,6 +741,7 @@ static void read_link(const char *path, char *out, size_t cap)
     if (n < 0) n = 0;
     out[n] = 0;
     out[strcspn(out, "\r\n")] = 0;
+    n = (ssize_t)strlen(out);
     while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t')) out[--n] = 0;
     if (out[0] != '/') out[0] = 0;
 }
@@ -939,10 +1048,17 @@ static const char *register_folder(const char *logical, struct reg_result *out, 
     (void)apps_unbind(id);
     apps_remove_tree(user_app, 0);
     apps_remove_tree(meta, 0);
-    if (apps_stage(source_real, id) != 0) return "stage_failed";
+    if (apps_stage(source_real, id) != 0) {
+        apps_remove_tree(user_app, 0);
+        apps_remove_tree(meta, 0);
+        return "stage_failed";
+    }
     rc = apps_bind(id, source_real, &err);
-    if (rc == -2) return "mounted";
-    if (rc != 0) return "nullfs_failed";
+    if (rc != 0) {
+        apps_remove_tree(user_app, 0);
+        apps_remove_tree(meta, 0);
+        return rc == -2 ? "mounted" : "nullfs_failed";
+    }
     snprintf(link, sizeof link, "%s/mount.lnk", user_app);
     {
         int fd = open(link, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -1000,7 +1116,7 @@ static int register_route(const struct http_request *r, struct http_stream *stre
         jb_add(&j, ",\"title_name\":");
         jb_string(&j, out.name);
         jb_addf(&j, ",\"used_nullfs\":%s}", out.used_nullfs ? "true" : "false");
-        result = http_respond(stream, 200, "application/json", j.data);
+        result = (j.failed || !j.data) ? mgmt_error(stream, 500, "failed", "no_memory") : http_respond(stream, 200, "application/json", j.data);
         jb_free(&j);
         return result;
     }
@@ -1083,7 +1199,7 @@ static int unregister_route(const struct http_request *r, struct http_stream *st
         jb_addf(&j, "{\"sony_uninstall_refused\":%s,\"sony_uninstall_rc\":", out.refused ? "true" : "false");
         jb_string(&j, out.refused ? detail : "");
         jb_addf(&j, ",\"still_present\":%s}", out.present ? "true" : "false");
-        result = http_respond(stream, 200, "application/json", j.data);
+        result = (j.failed || !j.data) ? mgmt_error(stream, 500, "failed", "no_memory") : http_respond(stream, 200, "application/json", j.data);
         jb_free(&j);
         return result;
     }
@@ -1117,12 +1233,12 @@ int apps_remount_once(void)
     p = buf;
     while (*p) {
         char *end = strchr(p, '\n'), *tab;
-        size_t len = end ? (size_t)(end - p) : strlen(p);
         char id[10], source[512], real[MAXP], link[MAXP], target[MAXP], type[64] = "";
+        size_t line_len = end ? (size_t)(end - p) : strlen(p);
+        size_t copy_len = line_len < sizeof source ? line_len : sizeof source - 1;
 
-        if (len >= sizeof source) len = sizeof source - 1;
-        memcpy(source, p, len);
-        source[len] = 0;
+        memcpy(source, p, copy_len);
+        source[copy_len] = 0;
         tab = strchr(source, '\t');
         if (tab && (size_t)(tab - source) == 9) {
             memcpy(id, source, 9);
@@ -1147,7 +1263,7 @@ int apps_remount_once(void)
                 } else skipped++;
             }
         }
-        p += len + (end ? 1 : 0);
+        p += line_len + (end ? 1 : 0);
     }
     free(buf);
     pthread_mutex_unlock(&g_apps_lock);

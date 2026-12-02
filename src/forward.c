@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -38,6 +39,8 @@
 #define DATA_MAX 16
 #define DATA_WAIT_MS 30000
 #define LISTENERS (FORWARD_MAX + DATA_MAX)
+_Static_assert(LISTENERS <= 64, "fwd_lwip_wait capacity");
+#define CONNECT_MS 5000
 #define LINKS_MAX 64
 #define BUFFER_BYTES (128 * 1024)
 #define LINE_BYTES 512
@@ -347,12 +350,14 @@ int forward_find_passive(const char *line, size_t length, struct forward_passive
 /* A lwIP port, open for one connection from peer, joined to target:to. 0 if none. */
 static uint16_t open_data(uint32_t target, uint16_t to, uint32_t peer, uint16_t owner)
 {
-    int fd = fwd_lwip_listen(0, 1), port, i;
+    int fd = fwd_lwip_listen(0, 1), port, i, active_data = 0;
 
     if (fd < 0) return 0;
     port = fwd_lwip_port(fd);
     pthread_mutex_lock(&g_lock);
-    for (i = 0; port > 0 && g_running && !__atomic_load_n(&g_stop, __ATOMIC_RELAXED) && i < LISTENERS; i++) {
+    for (i = 0; i < LISTENERS; i++)
+        if (g_listeners[i].fd >= 0 && g_listeners[i].data) active_data++;
+    for (i = 0; port > 0 && active_data < DATA_MAX && g_running && !__atomic_load_n(&g_stop, __ATOMIC_RELAXED) && i < LISTENERS; i++) {
         struct listener *l = &g_listeners[i];
 
         if (l->fd >= 0) continue;
@@ -468,12 +473,38 @@ static int send_line(struct link *l)
     return result;
 }
 
-/* From the service to the client. A connection whose service greets with 220 is
- * taken for FTP and goes on a line at a time. */
+/* From the service to the client. A connection whose service greets with "220 " or
+ * "220-" is taken for FTP and goes on a line at a time. Buffers at most 4 bytes while
+ * the prefix still matches "220 " / "220-" so fragmented greetings work without stalling
+ * short non-FTP protocols. */
 static int deliver(struct link *l, const char *data, size_t n)
 {
-    if (l->ftp < 0) l->ftp = !l->data && n >= 4 && !memcmp(data, "220", 3) && (data[3] == ' ' || data[3] == '-');
-    if (!l->ftp) return outer_send(l, data, n);
+    if (l->ftp < 0) {
+        if (l->data) {
+            l->ftp = 0;
+        } else {
+            static const char prefix[3] = {'2', '2', '0'};
+
+            while (n && l->line_used < 4) {
+                char c = *data++;
+
+                n--;
+                l->line[l->line_used++] = c;
+                if (l->line_used <= 3 ? c != prefix[l->line_used - 1] : (c != ' ' && c != '-')) {
+                    l->ftp = 0;
+                    if (outer_send(l, l->line, l->line_used) != 0) return -1;
+                    l->line_used = 0;
+                    break;
+                }
+                if (l->line_used == 4) {
+                    l->ftp = 1;
+                    break;
+                }
+            }
+            if (l->ftp < 0) return 0;
+        }
+    }
+    if (!l->ftp) return n ? outer_send(l, data, n) : 0;
     while (n) {
         size_t room = LINE_BYTES - l->line_used, take = n < room ? n : room;
         const char *end = memchr(data, '\n', take);
@@ -530,7 +561,7 @@ static int inner_connect(uint32_t target, uint16_t port)
 {
     struct sockaddr_in to;
     struct timeval timeout = {TICK_MS / 1000, (TICK_MS % 1000) * 1000};
-    int fd = socket(AF_INET, SOCK_STREAM, 0), on = 1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0), on = 1, flags, rc;
     int idle = 30, interval = 10, count = 6;
 
     if (fd < 0) return -1;
@@ -538,10 +569,42 @@ static int inner_connect(uint32_t target, uint16_t port)
     to.sin_family = AF_INET;
     to.sin_port = htons(port);
     to.sin_addr.s_addr = target;
-    if (connect(fd, (struct sockaddr *)&to, sizeof to) != 0) {
-        close(fd);
-        return -1;
+    flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    rc = connect(fd, (struct sockaddr *)&to, sizeof to);
+    if (rc != 0) {
+        int waited = 0, err = 0;
+        socklen_t elen = sizeof err;
+
+        if (errno != EINPROGRESS) {
+            close(fd);
+            return -1;
+        }
+        for (;;) {
+            struct pollfd pfd = {fd, POLLOUT, 0};
+            int slice = CONNECT_MS - waited, prc;
+
+            if (__atomic_load_n(&g_stop, __ATOMIC_RELAXED) || slice <= 0) {
+                close(fd);
+                return -1;
+            }
+            if (slice > 250) slice = 250;
+            do {
+                prc = poll(&pfd, 1, slice);
+            } while (prc < 0 && errno == EINTR);
+            if (prc > 0) break;
+            if (prc < 0) {
+                close(fd);
+                return -1;
+            }
+            waited += slice;
+        }
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err) {
+            close(fd);
+            return -1;
+        }
     }
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
 #ifdef SO_NOSIGPIPE
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
 #endif
@@ -773,8 +836,18 @@ static void *engine_main(void *unused)
         }
         pthread_mutex_unlock(&g_lock);
         if (fwd_lwip_wait(fds, n, WAIT_MS, ready) <= 0) continue;
-        for (i = 0; i < n; i++)
-            if (ready[i]) while (take(slots[i])) {}
+        for (i = 0; i < n; i++) {
+            if (ready[i] & 2) {
+                pthread_mutex_lock(&g_lock);
+                if (g_listeners[slots[i]].fd == fds[i]) {
+                    close_listener(&g_listeners[slots[i]]);
+                    g_changed = 1;
+                }
+                pthread_mutex_unlock(&g_lock);
+                continue;
+            }
+            if (ready[i] & 1) while (take(slots[i])) {}
+        }
     }
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < LISTENERS; i++)
@@ -787,22 +860,31 @@ static void *engine_main(void *unused)
 
 int forward_start(const char *address)
 {
-    int i, on = 0;
+    uint32_t addr = 0;
+    int i, on = 0, count;
 
-    if (g_running || inet_pton(AF_INET, address, &g_address) != 1) return -1;
+    if (!address || inet_pton(AF_INET, address, &addr) != 1) return -1;
     pthread_mutex_lock(&g_lock);
+    if (g_running) {
+        pthread_mutex_unlock(&g_lock);
+        return -1;
+    }
+    g_address = addr;
     load();
     for (i = 0; i < LISTENERS; i++) g_listeners[i].fd = -1;
     for (i = 0; i < g_count; i++) on += g_rules[i].on;
+    count = g_count;
     g_changed = 1;
-    g_stop = 0;
+    __atomic_store_n(&g_stop, 0, __ATOMIC_RELAXED);
     g_running = 1;
     pthread_mutex_unlock(&g_lock);
     if (pthread_create(&g_engine, NULL, engine_main, NULL) != 0) {
+        pthread_mutex_lock(&g_lock);
         g_running = 0;
+        pthread_mutex_unlock(&g_lock);
         return -1;
     }
-    say("forward: %d rules, %d on", g_count, on);
+    say("forward: %d rules, %d on", count, on);
     return 0;
 }
 

@@ -32,7 +32,11 @@
 #define PART_SUFFIX ".tom-part"
 #define TAR_BLOCK 512
 #define JOB_STACK (1024 * 1024)
+#ifdef __FreeBSD__
 #define O_DIRECT_BIT 0x00010000         /* FreeBSD's O_DIRECT */
+#else
+#define O_DIRECT_BIT 0
+#endif
 #define BENCH_FILE "/.tom-bench.tmp"
 #define BENCH_ALIGN 4096
 #define STOP_WAIT_TICKS 3000            /* a slow disk can hold one write for seconds */
@@ -83,8 +87,27 @@ struct transfer {
 static pthread_mutex_t g_transfer_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct transfer g_transfers[MAX_TRANSFERS];
 static unsigned g_transfer_id;
+static unsigned g_part_seq;
+static int g_bench_busy;
+static int g_bench_cancel;
 static char g_job_client[CLIENT_BYTES];
 static struct transfer *g_job_transfer;
+
+static int write_all_fd(int fd, const uint8_t *data, size_t length)
+{
+    while (length > 0) {
+        ssize_t n = write(fd, data, length);
+
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n == 0) errno = EIO;
+            return -1;
+        }
+        data += (size_t)n;
+        length -= (size_t)n;
+    }
+    return 0;
+}
 
 static long now_ms(void)
 {
@@ -391,24 +414,27 @@ static int make_folder(const struct http_request *r, struct http_stream *stream)
 static int rename_entry(const struct http_request *r, struct http_stream *stream)
 {
     char from[MAX_PATH_BYTES], to[MAX_PATH_BYTES];
-    struct stat st;
+    struct stat st_from, st_to;
 
     if (query_path(r, "from", from) != 0 || query_path(r, "to", to) != 0 || is_volume(from) || is_volume(to))
         return error(stream, 400, "bad_path");
-    if (lstat(to, &st) == 0 && strcasecmp(from, to)) return error(stream, 409, "exists");
+    if (lstat(from, &st_from) != 0) return fail(stream);
+    if (lstat(to, &st_to) == 0 &&
+        (strcasecmp(from, to) != 0 || st_from.st_dev != st_to.st_dev || st_from.st_ino != st_to.st_ino))
+        return error(stream, 409, "exists");
     if (rename(from, to) != 0) return fail(stream);
     return reply(stream, 200, "{}");
 }
 
 /* Stops at the first failure. Links are removed, never followed. */
-static int remove_tree(const char *path, int depth, volatile int *cancel)
+static int remove_tree(const char *path, int depth, int *cancel)
 {
     struct stat st;
     struct dirent *e;
     DIR *d;
     int result = 0;
 
-    if (cancel && *cancel) {
+    if (cancel && __atomic_load_n(cancel, __ATOMIC_RELAXED)) {
         errno = ECANCELED;
         return -1;
     }
@@ -422,6 +448,7 @@ static int remove_tree(const char *path, int depth, volatile int *cancel)
     if (!d) return -1;
     while (!result && (e = readdir(d)) != NULL) {
         char *child;
+        int n;
 
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         child = malloc(MAX_PATH_BYTES + 256);
@@ -430,7 +457,13 @@ static int remove_tree(const char *path, int depth, volatile int *cancel)
             result = -1;
             break;
         }
-        snprintf(child, MAX_PATH_BYTES + 256, "%s/%s", path, e->d_name);
+        n = snprintf(child, MAX_PATH_BYTES + 256, "%s/%s", path, e->d_name);
+        if (n < 0 || (size_t)n >= MAX_PATH_BYTES + 256) {
+            free(child);
+            errno = ENAMETOOLONG;
+            result = -1;
+            break;
+        }
         result = remove_tree(child, depth + 1, cancel);
         free(child);
     }
@@ -448,13 +481,17 @@ static int delete_entry(const struct http_request *r, struct http_stream *stream
 }
 
 /* Sizes up a tree: a job's total, and the folder size the page asks for. */
-static int measure(const char *path, int depth, uint64_t *bytes, uint64_t *files)
+static int measure(const char *path, int depth, uint64_t *bytes, uint64_t *files, int *cancel)
 {
     struct stat st;
     struct dirent *e;
     DIR *d;
     int result = 0;
 
+    if (cancel && __atomic_load_n(cancel, __ATOMIC_RELAXED)) {
+        errno = ECANCELED;
+        return -1;
+    }
     if (lstat(path, &st) != 0) return -1;
     if (S_ISLNK(st.st_mode)) return 0;
     if (!S_ISDIR(st.st_mode)) {
@@ -462,20 +499,31 @@ static int measure(const char *path, int depth, uint64_t *bytes, uint64_t *files
         ++*files;
         return 0;
     }
-    if (depth >= MAX_DEPTH) return -1;
+    if (depth >= MAX_DEPTH) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     d = opendir(path);
     if (!d) return -1;
     while (!result && (e = readdir(d)) != NULL) {
         char *child;
+        int n;
 
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         child = malloc(MAX_PATH_BYTES + 256);
         if (!child) {
+            errno = ENOMEM;
             result = -1;
             break;
         }
-        snprintf(child, MAX_PATH_BYTES + 256, "%s/%s", path, e->d_name);
-        result = measure(child, depth + 1, bytes, files);
+        n = snprintf(child, MAX_PATH_BYTES + 256, "%s/%s", path, e->d_name);
+        if (n < 0 || (size_t)n >= MAX_PATH_BYTES + 256) {
+            free(child);
+            errno = ENAMETOOLONG;
+            result = -1;
+            break;
+        }
+        result = measure(child, depth + 1, bytes, files, cancel);
         free(child);
     }
     closedir(d);
@@ -488,7 +536,7 @@ static int folder_size(const struct http_request *r, struct http_stream *stream)
     uint64_t bytes = 0, files = 0;
 
     if (query_path(r, "path", path) != 0) return error(stream, 400, "bad_path");
-    if (measure(path, 0, &bytes, &files) != 0) return fail(stream);
+    if (measure(path, 0, &bytes, &files, NULL) != 0) return fail(stream);
     snprintf(json, sizeof json, "{\"bytes\":%" PRIu64 ",\"files\":%" PRIu64 "}", bytes, files);
     return reply(stream, 200, json);
 }
@@ -630,56 +678,194 @@ static void say_pace(const char *path, uint64_t total, struct pace *p, long long
     p->since = now;
 }
 
+struct upload_writer {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int fd;
+    uint8_t *buf[2];
+    size_t len[2];
+    int ready[2];
+    int done;
+    int failed;
+    int err;
+    long long write_us;
+    long long slowest_write;
+    struct transfer *transfer;
+};
+
+static void *upload_writer_thread(void *arg)
+{
+    struct upload_writer *w = arg;
+    int idx = 0;
+
+    for (;;) {
+        size_t len;
+        long long t0, dt;
+        int ok, err = 0;
+
+        pthread_mutex_lock(&w->lock);
+        while (!w->ready[idx] && !w->done && !w->failed) pthread_cond_wait(&w->cond, &w->lock);
+        if (!w->ready[idx]) {
+            pthread_mutex_unlock(&w->lock);
+            break;
+        }
+        len = w->len[idx];
+        pthread_mutex_unlock(&w->lock);
+
+        t0 = now_us();
+        ok = write_all_fd(w->fd, w->buf[idx], len);
+        if (ok != 0) err = errno ? errno : EIO;
+        dt = now_us() - t0;
+
+        pthread_mutex_lock(&w->lock);
+        if (ok != 0) {
+            w->failed = 1;
+            w->err = err;
+        } else {
+            w->write_us += dt;
+            if (dt > w->slowest_write) w->slowest_write = dt;
+            transfer_add(w->transfer, len);
+        }
+        w->ready[idx] = 0;
+        pthread_cond_signal(&w->cond);
+        pthread_mutex_unlock(&w->lock);
+        idx ^= 1;
+    }
+    return NULL;
+}
+
 /* Whole blocks to the disk, not whatever one read returned: what arrived with the head
- * starts the first block, so every write but the last is IO_BYTES at a multiple of it. */
+ * starts the first block, so every write but the last is IO_BYTES at a multiple of it.
+ * Larger uploads overlap network reads with disk writes via a two-buffer writer thread. */
 static int receive(const struct http_request *r, struct http_stream *stream, int fd, uint64_t *total, struct transfer *t, const char *path)
 {
-    uint8_t *buffer = malloc(IO_BYTES);
+    uint8_t *buf0 = malloc(IO_BYTES), *buf1 = NULL;
     uint64_t want = r->length;
     size_t have = r->body_length < want ? r->body_length : (size_t)want;
     struct pace pace = {0};
-    int failed = 0;
+    struct upload_writer w;
+    pthread_t writer;
+    int async = 0, failed = 0, read_err = 0, idx = 0;
 
-    if (!buffer) {
+    if (!buf0) {
         errno = ENOMEM;
         return -1;
     }
-    if (have) memcpy(buffer, r->body, have);
+    if (have) memcpy(buf0, r->body, have);
+    if (want > IO_BYTES) {
+        buf1 = malloc(IO_BYTES);
+        if (buf1) {
+            pthread_attr_t attr;
+
+            memset(&w, 0, sizeof w);
+            pthread_mutex_init(&w.lock, NULL);
+            pthread_cond_init(&w.cond, NULL);
+            w.fd = fd;
+            w.buf[0] = buf0;
+            w.buf[1] = buf1;
+            w.transfer = t;
+            pthread_attr_init(&attr);
+            pthread_attr_setstacksize(&attr, 256 * 1024);
+            if (pthread_create(&writer, &attr, upload_writer_thread, &w) == 0) async = 1;
+            else {
+                pthread_cond_destroy(&w.cond);
+                pthread_mutex_destroy(&w.lock);
+            }
+            pthread_attr_destroy(&attr);
+        }
+    }
     pace.since = now_us();
     while (*total < want && !failed) {
         size_t room = want - *total < IO_BYTES ? (size_t)(want - *total) : IO_BYTES;
-        long long before = now_us(), between, after;
+        uint8_t *dst = async ? w.buf[idx] : buf0;
+        long long before, between, after;
 
+        if (async) {
+            pthread_mutex_lock(&w.lock);
+            while (w.ready[idx] && !w.failed) pthread_cond_wait(&w.cond, &w.lock);
+            if (w.failed) {
+                failed = 1;
+                read_err = w.err;
+            }
+            pthread_mutex_unlock(&w.lock);
+            if (failed) break;
+        }
+        before = now_us();
         while (have < room) {
-            ssize_t n = stream->read(stream->context, buffer + have, room - have);
+            ssize_t n = stream->read(stream->context, dst + have, room - have);
 
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) {
                 failed = 1;
+                read_err = n == 0 ? EPIPE : (errno ? errno : EIO);
                 break;
             }
             have += (size_t)n;
         }
         between = now_us();
-        if (have && write(fd, buffer, have) != (ssize_t)have) failed = 1;
-        after = now_us();
+        if (failed) break;
+        if (async) {
+            pthread_mutex_lock(&w.lock);
+            if (w.failed) {
+                failed = 1;
+                read_err = w.err;
+            } else {
+                w.len[idx] = have;
+                w.ready[idx] = 1;
+                pthread_cond_signal(&w.cond);
+                pace.write_us += w.write_us;
+                w.write_us = 0;
+                if (w.slowest_write > pace.slowest_write) pace.slowest_write = w.slowest_write;
+                w.slowest_write = 0;
+            }
+            pthread_mutex_unlock(&w.lock);
+            after = now_us();
+            idx ^= 1;
+        } else {
+            if (have && write_all_fd(fd, dst, have) != 0) {
+                failed = 1;
+                read_err = errno ? errno : EIO;
+            }
+            after = now_us();
+            if (!failed) {
+                transfer_add(t, have);
+                pace.write_us += after - between;
+                if (after - between > pace.slowest_write) pace.slowest_write = after - between;
+            }
+        }
+        if (failed) break;
         *total += have;
-        transfer_add(t, have);
         pace.bytes += have;
         pace.read_us += between - before;
-        pace.write_us += after - between;
         if (between - before > pace.slowest_read) pace.slowest_read = between - before;
-        if (after - between > pace.slowest_write) pace.slowest_write = after - between;
-        if (after - pace.since >= SAMPLE_MS * 1000LL && *total < want && !failed) say_pace(path, *total, &pace, after);
+        if (after - pace.since >= SAMPLE_MS * 1000LL && *total < want) say_pace(path, *total, &pace, after);
         have = 0;
     }
-    free(buffer);
-    return failed ? -1 : 0;
+    if (async) {
+        pthread_mutex_lock(&w.lock);
+        w.done = 1;
+        pthread_cond_signal(&w.cond);
+        pthread_mutex_unlock(&w.lock);
+        pthread_join(writer, NULL);
+        if (!failed && w.failed) {
+            failed = 1;
+            read_err = w.err;
+        }
+        pthread_cond_destroy(&w.cond);
+        pthread_mutex_destroy(&w.lock);
+    }
+    free(buf1);
+    free(buf0);
+    if (failed) {
+        errno = read_err ? read_err : EIO;
+        return -1;
+    }
+    return 0;
 }
 
 static int upload(const struct http_request *r, struct http_stream *stream)
 {
-    char path[MAX_PATH_BYTES], part[MAX_PATH_BYTES], parent[MAX_PATH_BYTES], json[160], client[CLIENT_BYTES];
+    char path[MAX_PATH_BYTES], part[MAX_PATH_BYTES + 24], parent[MAX_PATH_BYTES], json[160], client[CLIENT_BYTES];
     struct transfer *t;
     struct stat st;
     uint64_t total = 0;
@@ -697,7 +883,7 @@ static int upload(const struct http_request *r, struct http_stream *stream)
     slash = strrchr(parent, '/');
     if (slash) *slash = 0;
     if (r->length > free_bytes(parent)) return error(stream, 409, "no_space");
-    snprintf(part, sizeof part, "%s" PART_SUFFIX, path);
+    snprintf(part, sizeof part, "%s" PART_SUFFIX ".%u", path, __atomic_add_fetch(&g_part_seq, 1, __ATOMIC_RELAXED));
     fd = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) return fail(stream);
     client_of(r, client);
@@ -724,7 +910,13 @@ static int upload(const struct http_request *r, struct http_stream *stream)
         }
         sync_ms = now_ms() - before;
     }
-    close(fd);
+    if (close(fd) != 0) {
+        code = errno;
+        unlink(part);
+        transfer_end(t, "failed");
+        errno = code;
+        return fail(stream);
+    }
     if (rename(part, path) != 0) {
         /* exFAT refuses to rename over a file. */
         if (errno != EEXIST || unlink(path) != 0 || rename(part, path) != 0) {
@@ -773,15 +965,11 @@ static void add_attachment_name(struct text *t, const char *name)
     add_text(t, "\r\n");
 }
 
-static int send_file(int fd, uint64_t offset, uint64_t left, struct http_stream *stream, struct transfer *t)
+static int send_file_buf(int fd, uint64_t offset, uint64_t left, struct http_stream *stream, struct transfer *t, uint8_t *buffer)
 {
-    uint8_t *buffer = malloc(IO_BYTES);
     int result = 0;
 
-    if (!buffer || lseek(fd, (off_t)offset, SEEK_SET) < 0) {
-        free(buffer);
-        return -1;
-    }
+    if (offset && lseek(fd, (off_t)offset, SEEK_SET) < 0) return -1;
     while (left && !result) {
         ssize_t n = read(fd, buffer, left < IO_BYTES ? (size_t)left : IO_BYTES);
 
@@ -793,6 +981,16 @@ static int send_file(int fd, uint64_t offset, uint64_t left, struct http_stream 
             transfer_add(t, (uint64_t)n);
         }
     }
+    return result;
+}
+
+static int send_file(int fd, uint64_t offset, uint64_t left, struct http_stream *stream, struct transfer *t)
+{
+    uint8_t *buffer = malloc(IO_BYTES);
+    int result;
+
+    if (!buffer) return -1;
+    result = send_file_buf(fd, offset, left, stream, t, buffer);
     free(buffer);
     return result;
 }
@@ -871,7 +1069,7 @@ static void tar_header(uint8_t *h, const char *name, uint64_t size, int64_t mtim
     } else {
         octal((char *)h + 124, 12, size);
     }
-    octal((char *)h + 136, 12, (uint64_t)mtime);
+    octal((char *)h + 136, 12, mtime < 0 ? 0 : (uint64_t)mtime);
     memset(h + 148, ' ', 8);
     h[156] = (uint8_t)type;
     memcpy(h + 257, "ustar  ", 8);
@@ -902,7 +1100,7 @@ static int tar_entry(struct http_stream *stream, const char *name, uint64_t size
     return http_write_all(stream, block, TAR_BLOCK);
 }
 
-static int tar_tree(struct http_stream *stream, const char *path, const char *name, int depth, uint64_t *bytes, struct transfer *t)
+static int tar_tree(struct http_stream *stream, const char *path, const char *name, int depth, uint64_t *bytes, struct transfer *t, uint8_t *io_buf)
 {
     static const uint8_t zeros[TAR_BLOCK];
     struct stat st;
@@ -910,11 +1108,16 @@ static int tar_tree(struct http_stream *stream, const char *path, const char *na
     if (lstat(path, &st) != 0 || depth >= MAX_DEPTH) return 0;  /* gone since: leave it out */
     if (S_ISREG(st.st_mode)) {
         int fd = open(path, O_RDONLY), result;
-        size_t pad = (TAR_BLOCK - (size_t)(st.st_size % TAR_BLOCK)) % TAR_BLOCK;
+        size_t pad;
 
         if (fd < 0) return 0;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
+            return 0;
+        }
+        pad = (TAR_BLOCK - (size_t)((uint64_t)st.st_size % TAR_BLOCK)) % TAR_BLOCK;
         result = tar_entry(stream, name, (uint64_t)st.st_size, st.st_mtime, '0');
-        if (!result && st.st_size) result = send_file(fd, 0, (uint64_t)st.st_size, stream, t);
+        if (!result && st.st_size) result = send_file_buf(fd, 0, (uint64_t)st.st_size, stream, t, io_buf);
         close(fd);
         *bytes += (uint64_t)st.st_size;
         return !result && pad ? http_write_all(stream, zeros, pad) : result;
@@ -923,19 +1126,30 @@ static int tar_tree(struct http_stream *stream, const char *path, const char *na
         char *child_path, *child_name, folder[MAX_PATH_BYTES + 2];
         struct dirent *e;
         DIR *d;
-        int result;
+        int result, n;
 
-        snprintf(folder, sizeof folder, "%s/", name);
+        n = snprintf(folder, sizeof folder, "%s/", name);
+        if (n < 0 || (size_t)n >= sizeof folder) return -1;
         result = tar_entry(stream, folder, 0, st.st_mtime, '5');
         d = result ? NULL : opendir(path);
         if (!d) return result;
         child_path = malloc(MAX_PATH_BYTES + 256);
         child_name = malloc(MAX_PATH_BYTES + 256);
-        while (!result && child_path && child_name && (e = readdir(d)) != NULL) {
-            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-            snprintf(child_path, MAX_PATH_BYTES + 256, "%s/%s", path, e->d_name);
-            snprintf(child_name, MAX_PATH_BYTES + 256, "%s/%s", name, e->d_name);
-            result = tar_tree(stream, child_path, child_name, depth + 1, bytes, t);
+        if (!child_path || !child_name) {
+            result = -1;
+        } else {
+            while (!result && (e = readdir(d)) != NULL) {
+                int np, nn;
+
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                np = snprintf(child_path, MAX_PATH_BYTES + 256, "%s/%s", path, e->d_name);
+                nn = snprintf(child_name, MAX_PATH_BYTES + 256, "%s/%s", name, e->d_name);
+                if (np < 0 || (size_t)np >= MAX_PATH_BYTES + 256 || nn < 0 || (size_t)nn >= MAX_PATH_BYTES + 256) {
+                    result = -1;
+                    break;
+                }
+                result = tar_tree(stream, child_path, child_name, depth + 1, bytes, t, io_buf);
+            }
         }
         free(child_path);
         free(child_name);
@@ -951,12 +1165,15 @@ static int download_folder(const struct http_request *r, struct http_stream *str
     char path[MAX_PATH_BYTES], name[300];
     struct text head = {NULL, 0, 0, 0};
     struct transfer *t;
+    uint8_t *io_buf;
     const char *base;
     uint64_t bytes = 0;
     long started = now_ms();
     int result;
 
     if (query_path(r, "path", path) != 0) return error(stream, 400, "bad_path");
+    io_buf = malloc(IO_BYTES);
+    if (!io_buf) return error(stream, 503, "no_memory");
     base = strrchr(path, '/');
     base = base && base[1] ? base + 1 : "volume";
     snprintf(name, sizeof name, "%s.tar", base);
@@ -966,8 +1183,9 @@ static int download_folder(const struct http_request *r, struct http_stream *str
     result = head.failed ? -1 : http_write_all(stream, head.data, head.used);
     free(head.data);
     t = transfer_begin("download", path, "", 0);
-    if (!result) result = tar_tree(stream, path, base, 0, &bytes, t);
+    if (!result) result = tar_tree(stream, path, base, 0, &bytes, t, io_buf);
     if (!result) result = http_write_all(stream, zeros, sizeof zeros);
+    free(io_buf);
     transfer_end(t, result ? "failed" : "done");
     if (!result) note_transfer("folder download", path, bytes, now_ms() - started, 0);
     return result;
@@ -1000,21 +1218,21 @@ static int copy_file(const char *from, const char *to, const struct stat *st, ui
     for (;;) {
         ssize_t n = read(in, buffer, IO_BYTES);
 
-        if (g_job.cancel) {
+        if (__atomic_load_n(&g_job.cancel, __ATOMIC_RELAXED)) {
             code = ECANCELED;
             break;
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) code = errno;
         if (n <= 0) break;
-        if (write(out, buffer, (size_t)n) != n) {
+        if (write_all_fd(out, buffer, (size_t)n) != 0) {
             code = errno ? errno : EIO;
             break;
         }
         job_add((uint64_t)n);
     }
     if (!code && (uint64_t)st->st_size >= SYNC_FROM && fsync(out) != 0) code = errno;
-    close(out);
+    if (close(out) != 0 && !code) code = errno;
     close(in);
     if (!code && rename(part, to) != 0) code = errno;
     if (code) {
@@ -1032,7 +1250,7 @@ static int copy_tree(const char *from, const char *to, int depth, uint8_t *buffe
     DIR *d;
     int result = 0;
 
-    if (g_job.cancel) {
+    if (__atomic_load_n(&g_job.cancel, __ATOMIC_RELAXED)) {
         errno = ECANCELED;
         return -1;
     }
@@ -1049,6 +1267,7 @@ static int copy_tree(const char *from, const char *to, int depth, uint8_t *buffe
     if (!d) return -1;
     while (!result && (e = readdir(d)) != NULL) {
         char *child_from, *child_to;
+        int nf, nt;
 
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         child_from = malloc(MAX_PATH_BYTES + 256);
@@ -1060,8 +1279,15 @@ static int copy_tree(const char *from, const char *to, int depth, uint8_t *buffe
             result = -1;
             break;
         }
-        snprintf(child_from, MAX_PATH_BYTES + 256, "%s/%s", from, e->d_name);
-        snprintf(child_to, MAX_PATH_BYTES + 256, "%s/%s", to, e->d_name);
+        nf = snprintf(child_from, MAX_PATH_BYTES + 256, "%s/%s", from, e->d_name);
+        nt = snprintf(child_to, MAX_PATH_BYTES + 256, "%s/%s", to, e->d_name);
+        if (nf < 0 || (size_t)nf >= MAX_PATH_BYTES + 256 || nt < 0 || (size_t)nt >= MAX_PATH_BYTES + 256) {
+            free(child_from);
+            free(child_to);
+            errno = ENAMETOOLONG;
+            result = -1;
+            break;
+        }
         result = copy_tree(child_from, child_to, depth + 1, buffer);
         free(child_from);
         free(child_to);
@@ -1109,7 +1335,7 @@ int files_job_run(struct http_stream *stream, const char *kind, const char *labe
         return error(stream, 409, "job_running");
     }
     g_job.running = 1;
-    g_job.cancel = 0;
+    __atomic_store_n(&g_job.cancel, 0, __ATOMIC_RELAXED);
     g_job.move = 0;
     g_job.kind = kind;
     g_job.state = "running";
@@ -1151,7 +1377,7 @@ int files_job_size(uint64_t bytes)
         if (slash) *slash = 0;
         if (bytes > free_bytes(parent)) return -1;
     }
-    g_job_transfer = transfer_begin(g_job.kind, g_job.from, g_job_client, bytes);
+    if (!g_job_transfer) g_job_transfer = transfer_begin(g_job.kind, g_job.from, g_job_client, bytes);
     return 0;
 }
 
@@ -1204,19 +1430,25 @@ int files_job_canceled(void)
 void files_job_end(const char *error_code)
 {
     int has_to;
+    uint64_t done;
+    long started;
+    const char *kind;
 
     pthread_mutex_lock(&g_job.lock);
     has_to = g_job.to[0] != 0;
+    done = g_job.done;
+    started = g_job.started;
+    kind = g_job.kind;
     pthread_mutex_unlock(&g_job.lock);
     if (!error_code || !error_code[0]) {
         if (has_to) {
-            note_transfer(g_job.kind, g_job.to, g_job.done, now_ms() - g_job.started, 0);
-        } else if (g_log && g_job.done > 0) {
-            long ms = now_ms() - g_job.started;
+            note_transfer(kind, g_job.to, done, now_ms() - started, 0);
+        } else if (g_log && done > 0) {
+            long ms = now_ms() - started;
             char line[192];
 
-            snprintf(line, sizeof line, "%s: %" PRIu64 " bytes in %ld ms, %" PRIu64 " MB/s", g_job.kind, g_job.done, ms,
-                ms > 0 ? g_job.done / (uint64_t)ms / 1000 : 0);
+            snprintf(line, sizeof line, "%s: %" PRIu64 " bytes in %ld ms, %" PRIu64 " MB/s", kind, done, ms,
+                ms > 0 ? done / (uint64_t)ms / 1000 : 0);
             g_log(line);
         }
         job_finish("done", "");
@@ -1242,9 +1474,11 @@ static void *job_thread(void *unused)
     snprintf(parent, sizeof parent, "%s", g_job.to);
     slash = strrchr(parent, '/');
     if (slash) *slash = 0;
-    if (measure(g_job.from, 0, &bytes, &files) != 0) {
+    if (measure(g_job.from, 0, &bytes, &files, &g_job.cancel) != 0) {
+        int code = errno;
+
         free(buffer);
-        job_finish("failed", errno_code(errno));
+        job_finish(code == ECANCELED ? "canceled" : "failed", code == ECANCELED ? "" : errno_code(code));
         return NULL;
     }
     pthread_mutex_lock(&g_job.lock);
@@ -1288,7 +1522,7 @@ static int start_thread(struct http_stream *stream, void *(*body)(void *), const
         return error(stream, 409, "job_running");
     }
     g_job.running = 1;
-    g_job.cancel = 0;
+    __atomic_store_n(&g_job.cancel, 0, __ATOMIC_RELAXED);
     g_job.move = !strcmp(kind, "move");
     g_job.kind = kind;
     g_job.state = "running";
@@ -1330,7 +1564,10 @@ static int start_job(const struct http_request *r, struct http_stream *stream, i
         pthread_mutex_lock(&g_job.lock);
         if (!g_job.running) {
             g_job.state = "done";
+            g_job.kind = "move";
+            g_job.move = 1;
             g_job.error[0] = 0;
+            g_job.detail[0] = 0;
             g_job.done = g_job.total = 0;
             g_job.started = g_job.ended = now_ms();
         }
@@ -1359,14 +1596,13 @@ void files_stop(void)
 {
     int running, i;
 
-    pthread_mutex_lock(&g_job.lock);
-    g_job.cancel = 1;
-    pthread_mutex_unlock(&g_job.lock);
+    __atomic_store_n(&g_job.cancel, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_bench_cancel, 1, __ATOMIC_RELEASE);
     for (i = 0; i < STOP_WAIT_TICKS; i++) {
         pthread_mutex_lock(&g_job.lock);
         running = g_job.running;
         pthread_mutex_unlock(&g_job.lock);
-        if (!running) return;
+        if (!running && !__atomic_load_n(&g_bench_busy, __ATOMIC_ACQUIRE)) return;
         usleep(STOP_TICK_US);
     }
 }
@@ -1423,49 +1659,61 @@ static void fill_block(uint8_t *block, size_t length)
 
 static int bench(const struct http_request *r, struct http_stream *stream)
 {
-    static int busy;
     char path[MAX_PATH_BYTES], file[MAX_PATH_BYTES + 32], json[128], line[MAX_PATH_BYTES + 128];
     uint8_t *allocated, *block;
     long started, written_ms = 0, read_ms = 0;
-    int fd, direct = 1, i, failed = 0;
+    int fd = -1, direct = O_DIRECT_BIT != 0, i, failed = 0;
     uint64_t done = 0;
 
     if (query_path(r, "path", path) != 0 || !is_volume(path)) return error(stream, 400, "bad_path");
     if (free_bytes(path) < (uint64_t)BENCH_MIB * 2 * 1024 * 1024) return error(stream, 409, "no_space");
-    if (__atomic_exchange_n(&busy, 1, __ATOMIC_RELAXED)) return error(stream, 409, "busy");
+    if (__atomic_exchange_n(&g_bench_busy, 1, __ATOMIC_ACQ_REL)) return error(stream, 409, "busy");
+    __atomic_store_n(&g_bench_cancel, 0, __ATOMIC_RELEASE);
     allocated = malloc(IO_BYTES + BENCH_ALIGN);
     if (!allocated) {
-        busy = 0;
+        __atomic_store_n(&g_bench_busy, 0, __ATOMIC_RELEASE);
         return error(stream, 503, "no_memory");
     }
     block = (uint8_t *)(((uintptr_t)allocated + BENCH_ALIGN - 1) & ~(uintptr_t)(BENCH_ALIGN - 1));
     fill_block(block, IO_BYTES);
     snprintf(file, sizeof file, "%s" BENCH_FILE, path);
-    fd = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT_BIT, 0666);
+    if (direct) fd = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT_BIT, 0666);
     if (fd < 0) {                       /* exFAT may refuse it */
         direct = 0;
         fd = open(file, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     }
     if (fd < 0) {
         free(allocated);
-        busy = 0;
+        __atomic_store_n(&g_bench_busy, 0, __ATOMIC_RELEASE);
         return fail(stream);
     }
     started = now_ms();
-    for (i = 0; i < BENCH_MIB && !failed; i++) failed = write(fd, block, IO_BYTES) != IO_BYTES;
+    for (i = 0; i < BENCH_MIB && !failed; i++) {
+        if (__atomic_load_n(&g_bench_cancel, __ATOMIC_ACQUIRE)) {
+            failed = 1;
+            break;
+        }
+        failed = write_all_fd(fd, block, IO_BYTES) != 0;
+    }
     if (!failed && fsync(fd) != 0) failed = 1;
     written_ms = now_ms() - started;
-    close(fd);
+    if (close(fd) != 0) failed = 1;
     fd = failed ? -1 : open(file, direct ? O_RDONLY | O_DIRECT_BIT : O_RDONLY);
     if (fd >= 0) {
         started = now_ms();
-        while (done < (uint64_t)BENCH_MIB * IO_BYTES && read(fd, block, IO_BYTES) == IO_BYTES) done += IO_BYTES;
+        while (done < (uint64_t)BENCH_MIB * IO_BYTES && !__atomic_load_n(&g_bench_cancel, __ATOMIC_ACQUIRE)) {
+            ssize_t n = read(fd, block, IO_BYTES);
+
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            done += (uint64_t)n;
+        }
         read_ms = now_ms() - started;
         close(fd);
     }
     unlink(file);
     free(allocated);
-    busy = 0;
+    __atomic_store_n(&g_bench_busy, 0, __ATOMIC_RELEASE);
     if (failed) return error(stream, 409, "failed");
     snprintf(line, sizeof line, "disk %s: write %ld Mbit/s, read %ld Mbit/s, %d MiB, %s", path, mbps_of((uint64_t)BENCH_MIB * IO_BYTES, written_ms),
         mbps_of(done, read_ms), BENCH_MIB, direct ? "O_DIRECT" : "through the cache, so the read may be the cache's");
@@ -1500,9 +1748,7 @@ int files_route(const struct http_request *r, struct http_stream *stream)
         if (!strcmp(path, "copy")) return start_job(r, stream, 0);
         if (!strcmp(path, "move")) return start_job(r, stream, 1);
         if (!strcmp(path, "cancel")) {
-            pthread_mutex_lock(&g_job.lock);
-            g_job.cancel = 1;
-            pthread_mutex_unlock(&g_job.lock);
+            __atomic_store_n(&g_job.cancel, 1, __ATOMIC_RELAXED);
             return reply(stream, 200, "{}");
         }
     }

@@ -15,3 +15,4 @@ int tile_remove(void) { tile_calls[2]++; return 0; }
 void tile_status(char *out, size_t capacity) { snprintf(out, capacity, "{\"state\":\"installed\",\"error\":\"\"}"); }
 void crash_log_start(void) {}
 void crash_stage(const char *what) { (void)what; }
+void crash_set_stop(void (*on_stop)(void)) { (void)on_stop; }

@@ -102,7 +102,7 @@ static struct conn_state *conn_state(void)
 
 int http_url_parse(const char *text, struct http_url *out)
 {
-    const char *p, *host_end, *path;
+    const char *p, *slash, *colon, *host_end, *path;
     char host[32];
     unsigned long port = 0;
     size_t len;
@@ -111,24 +111,40 @@ int http_url_parse(const char *text, struct http_url *out)
     memset(out, 0, sizeof *out);
     if (!text || strncmp(text, "http://", 7)) return -1;
     p = text + 7;
-    host_end = strchr(p, ':');
-    if (!host_end || host_end == p || host_end - p >= (ptrdiff_t)sizeof host) return -1;
+    slash = strchr(p, '/');
+    if (!slash || slash == p) return -1;
+    colon = memchr(p, ':', (size_t)(slash - p));
+    host_end = colon ? colon : slash;
+    if (host_end == p || host_end - p >= (ptrdiff_t)sizeof host) return -1;
     memcpy(host, p, (size_t)(host_end - p));
     host[host_end - p] = 0;
     if (inet_pton(AF_INET, host, &address) != 1) return -1;
-    p = host_end + 1;
-    if (!isdigit((unsigned char)*p)) return -1;
-    while (isdigit((unsigned char)*p)) {
-        port = port * 10 + (unsigned long)(*p - '0');
-        if (port > 65535) return -1;
-        p++;
+    if (colon) {
+        p = colon + 1;
+        if (!isdigit((unsigned char)*p)) return -1;
+        while (isdigit((unsigned char)*p)) {
+            port = port * 10 + (unsigned long)(*p - '0');
+            if (port > 65535) return -1;
+            p++;
+        }
+        if (!port || p != slash) return -1;
+    } else {
+        port = 80;
+        p = slash;
     }
-    if (!port || *p != '/') return -1;
     path = p;
     len = strlen(path);
     if (!len || len > 512) return -1;
-    for (p = path; *p; p++)
-        if (!isalnum((unsigned char)*p) && *p != '_' && *p != '.' && *p != '/' && *p != '-') return -1;
+    for (p = path; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+
+        if (c == '%') {
+            if (!isxdigit((unsigned char)p[1]) || !isxdigit((unsigned char)p[2])) return -1;
+            p += 2;
+            continue;
+        }
+        if (!isalnum(c) && !strchr("._/-~:?=&+@(),;!$'", (char)c)) return -1;
+    }
     snprintf(out->host, sizeof out->host, "%s", host);
     out->port = (uint16_t)port;
     snprintf(out->path, sizeof out->path, "%s", path);
@@ -138,10 +154,9 @@ int http_url_parse(const char *text, struct http_url *out)
 static int finish_connect_kernel(int fd, uint32_t address, uint16_t port)
 {
     struct sockaddr_in to;
-    struct pollfd pfd;
     int error = 0;
     socklen_t len = sizeof error;
-    int flags, rc;
+    int flags, rc, waited = 0;
 
     memset(&to, 0, sizeof to);
     to.sin_family = AF_INET;
@@ -152,10 +167,26 @@ static int finish_connect_kernel(int fd, uint32_t address, uint16_t port)
     rc = connect(fd, (struct sockaddr *)&to, sizeof to);
     if (rc != 0 && errno != EINPROGRESS) return -1;
     if (rc != 0) {
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        pfd.revents = 0;
-        if (poll(&pfd, 1, HTTP_DIAL_MS) <= 0) return -1;
+        for (;;) {
+            struct pollfd pfd = {fd, POLLOUT, 0};
+            int slice = HTTP_DIAL_MS - waited, prc;
+
+            if (stop_requested()) {
+                errno = ECANCELED;
+                return -1;
+            }
+            if (slice <= 0) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            if (slice > 500) slice = 500;
+            do {
+                prc = poll(&pfd, 1, slice);
+            } while (prc < 0 && errno == EINTR);
+            if (prc > 0) break;
+            if (prc < 0) return -1;
+            waited += slice;
+        }
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) != 0 || error) {
             errno = error ? error : ECONNREFUSED;
             return -1;
@@ -175,13 +206,29 @@ static int finish_connect_lwip(int fd, uint32_t address, uint16_t port)
     errno = ENOSYS;
     return -1;
 #else
-    int error = 0, rc;
+    int error = 0, rc, waited = 0;
 
     if (smb_lwip_nonblocking(fd, 1) != 0) return -1;
     rc = smb_lwip_connect(fd, address, port);
     if (rc != 0 && errno != EINPROGRESS) return -1;
     if (rc != 0) {
-        if (smb_lwip_poll(fd, SMB_LWIP_OUT, HTTP_DIAL_MS) <= 0) return -1;
+        for (;;) {
+            int slice = HTTP_DIAL_MS - waited, prc;
+
+            if (stop_requested()) {
+                errno = ECANCELED;
+                return -1;
+            }
+            if (slice <= 0) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            if (slice > 500) slice = 500;
+            prc = smb_lwip_poll(fd, SMB_LWIP_OUT, slice);
+            if (prc > 0) break;
+            if (prc < 0) return -1;
+            waited += slice;
+        }
         if (smb_lwip_error(fd, &error) != 0 || error) {
             errno = error ? error : ECONNREFUSED;
             return -1;
@@ -375,8 +422,20 @@ int http_fetch_test_writes;
 
 static void header_value(char *p, char *out, size_t cap)
 {
+    size_t len;
+
     while (*p == ' ' || *p == '\t') p++;
     snprintf(out, cap, "%s", p);
+    len = strlen(out);
+    while (len > 0 && (out[len - 1] == ' ' || out[len - 1] == '\t')) out[--len] = 0;
+}
+
+static int validator_mismatch(const char *validator, const struct reply *r)
+{
+    if (!validator || !validator[0]) return 0;
+    if (validator[0] == '"' || !strncmp(validator, "W/\"", 3))
+        return r->etag[0] && strcmp(validator, r->etag) != 0;
+    return r->modified[0] && strcmp(validator, r->modified) != 0;
 }
 
 static int parse_head(char *head, struct reply *r)
@@ -404,10 +463,12 @@ static int parse_head(char *head, struct reply *r)
         else if (!strcasecmp(line, "Connection")) {
             if (strcasestr(colon + 1, "close")) r->close_after = 1;
             else if (strcasestr(colon + 1, "keep-alive")) r->keep_alive = 1;
-        }
-        else if (!strcasecmp(line, "Content-Range")) {
-            *colon = ':';
-            if (sscanf(line, "Content-Range: bytes %" SCNu64 "-%" SCNu64 "/%" SCNu64, &r->range_first, &r->range_last, &r->range_total) == 3)
+        } else if (!strcasecmp(line, "Content-Range")) {
+            const char *v = colon + 1;
+
+            while (*v == ' ' || *v == '\t') v++;
+            if (!strncasecmp(v, "bytes ", 6) &&
+                sscanf(v + 6, "%" SCNu64 "-%" SCNu64 "/%" SCNu64, &r->range_first, &r->range_last, &r->range_total) == 3)
                 r->has_range = 1;
         }
     }
@@ -436,7 +497,7 @@ static int fetch_once(const struct http_url *url, uint64_t first, uint64_t last,
         "GET %s HTTP/1.1\r\nHost: %s:%u\r\nRange: bytes=%" PRIu64 "-%" PRIu64 "\r\n%s%s%sConnection: keep-alive\r\nUser-Agent: tom-ps5-usbnet\r\n\r\n",
         url->path, url->host, url->port, first, last, etag && etag[0] ? "If-Range: " : "", etag && etag[0] ? etag : "", etag && etag[0] ? "\r\n" : "");
 #ifdef MGMT_TESTING
-    http_fetch_test_writes++;
+    __atomic_fetch_add(&http_fetch_test_writes, 1, __ATOMIC_RELAXED);
 #endif
     if (n <= 0 || write_all(c, request, (size_t)n) != 0) {
         conn_drop(state);
@@ -479,7 +540,7 @@ static int fetch_once(const struct http_url *url, uint64_t first, uint64_t last,
         if (reply->status == 200 && etag && etag[0]) result = HTTP_FETCH_CHANGED;
         goto out;
     }
-    if (etag && etag[0] && reply->etag[0] && strcmp(etag, reply->etag)) {
+    if (validator_mismatch(etag, reply)) {
         result = HTTP_FETCH_CHANGED;
         goto out;
     }
@@ -564,7 +625,7 @@ static int stream_once(const struct http_url *url, uint64_t first, uint64_t last
         "GET %s HTTP/1.1\r\nHost: %s:%u\r\nRange: bytes=%" PRIu64 "-%" PRIu64 "\r\n%s%s%sConnection: keep-alive\r\nUser-Agent: tom-ps5-usbnet\r\n\r\n",
         url->path, url->host, url->port, first, last, etag && etag[0] ? "If-Range: " : "", etag && etag[0] ? etag : "", etag && etag[0] ? "\r\n" : "");
 #ifdef MGMT_TESTING
-    http_fetch_test_writes++;
+    __atomic_fetch_add(&http_fetch_test_writes, 1, __ATOMIC_RELAXED);
 #endif
     if (n <= 0 || write_all(c, request, (size_t)n) != 0) {
         conn_drop(state);
@@ -600,7 +661,7 @@ static int stream_once(const struct http_url *url, uint64_t first, uint64_t last
         if (reply.status == 200 && etag && etag[0]) result = HTTP_FETCH_CHANGED;
         goto out;
     }
-    if (etag && etag[0] && reply.etag[0] && strcmp(etag, reply.etag)) {
+    if (validator_mismatch(etag, &reply)) {
         result = HTTP_FETCH_CHANGED;
         goto out;
     }
@@ -628,6 +689,16 @@ static int stream_once(const struct http_url *url, uint64_t first, uint64_t last
 
                 if (got < 0 && errno == EINTR) continue;
                 if (got <= 0) {
+                    if (got_body > 0) {
+                        if (sink(ctx, piece, got_body) != 0) {
+                            free(piece);
+                            conn_drop(state);
+                            free(head);
+                            return HTTP_FETCH_SINK;
+                        }
+                        *delivered += got_body;
+                        left -= got_body;
+                    }
                     free(piece);
                     goto out;
                 }

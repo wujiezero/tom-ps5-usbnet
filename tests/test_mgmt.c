@@ -100,6 +100,31 @@ static int route(void *c, const struct http_request *r, struct http_stream *s)
 static int info(void *c, char *o, size_t n) { (void)c; (void)o; (void)n; return 0; }
 static const struct http_backend backend = {.route = route, .info = info};
 
+static int request_raw(const char *method, const char *target, const uint8_t *data, size_t length, char **body)
+{
+    size_t room = 4096 + length;
+    char *wire = malloc(room), *split;
+    int used = snprintf(wire, room, "%s %s HTTP/1.1\r\nHost: 192.0.2.5\r\n", method, target), status = 0;
+    struct memory m = {0};
+    struct http_stream stream = {&m, memory_read, memory_write};
+
+    CHECK(wire);
+    if (data && length > 0)
+        used += snprintf(wire + used, room - (size_t)used, "Content-Type: application/octet-stream\r\nContent-Length: %zu\r\n", length);
+    used += snprintf(wire + used, room - (size_t)used, "\r\n");
+    if (data && length > 0) memcpy(wire + used, data, length);
+    m.in = (uint8_t *)wire;
+    m.in_length = (size_t)used + length;
+    http_serve(&backend, &stream);
+    free(wire);
+    CHECK(m.out);
+    CHECK(sscanf(m.out, "HTTP/1.1 %d", &status) == 1);
+    split = strstr(m.out, "\r\n\r\n");
+    if (body) *body = strdup(split ? split + 4 : "");
+    free(m.out);
+    return status;
+}
+
 static int request(const char *method, const char *target, const char *data, char **body)
 {
     size_t length = data ? strlen(data) : 0, room = 4096 + length;
@@ -517,6 +542,8 @@ struct upstream {
     int fd;
     uint16_t port;
     int stop;
+    int conns;
+    pthread_t thread;
     int requests;
     int change_after;
     uint64_t starts[64];
@@ -568,7 +595,8 @@ static void serve_conn(int fd, struct upstream *u)
         if (u->stall_end && b == u->stall_end) {
             /* Stall after head plus a piece: the connection stays open and silent. */
             if (write(fd, u->data + a, u->drop_after) != (ssize_t)u->drop_after) return;
-            for (;;) usleep(50000);
+            while (!__atomic_load_n(&u->stop, __ATOMIC_ACQUIRE)) usleep(50000);
+            return;
         }
         if (write(fd, u->data + a, len) != (ssize_t)len) return;
         if (u->close_each) return;
@@ -584,10 +612,12 @@ struct upstream_conn {
 static void *upstream_conn_main(void *arg)
 {
     struct upstream_conn *c = arg;
+    struct upstream *u = c->u;
 
-    serve_conn(c->fd, c->u);
+    serve_conn(c->fd, u);
     close(c->fd);
     free(c);
+    __atomic_sub_fetch(&u->conns, 1, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -595,7 +625,7 @@ static void *upstream_main(void *arg)
 {
     struct upstream *u = arg;
 
-    while (!u->stop) {
+    while (!__atomic_load_n(&u->stop, __ATOMIC_ACQUIRE)) {
         struct pollfd p = {u->fd, POLLIN, 0};
         int rc = poll(&p, 1, 50);
 
@@ -609,6 +639,7 @@ static void *upstream_main(void *arg)
                 CHECK(c);
                 c->fd = fd;
                 c->u = u;
+                __atomic_add_fetch(&u->conns, 1, __ATOMIC_ACQ_REL);
                 CHECK(pthread_create(&thread, NULL, upstream_conn_main, c) == 0);
                 pthread_detach(thread);
             }
@@ -621,7 +652,6 @@ static void upstream_start(struct upstream *u, size_t size)
 {
     struct sockaddr_in a;
     socklen_t alen = sizeof a;
-    pthread_t thread;
     size_t i;
 
     memset(u, 0, sizeof *u);
@@ -642,13 +672,17 @@ static void upstream_start(struct upstream *u, size_t size)
     CHECK(listen(u->fd, 8) == 0);
     CHECK(getsockname(u->fd, (struct sockaddr *)&a, &alen) == 0);
     u->port = ntohs(a.sin_port);
-    CHECK(pthread_create(&thread, NULL, upstream_main, u) == 0);
-    pthread_detach(thread);
+    CHECK(pthread_create(&u->thread, NULL, upstream_main, u) == 0);
 }
 
 static void upstream_stop(struct upstream *u)
 {
-    u->stop = 1;
+    int i;
+
+    __atomic_store_n(&u->stop, 1, __ATOMIC_RELEASE);
+    pthread_join(u->thread, NULL);
+    for (i = 0; i < 100 && __atomic_load_n(&u->conns, __ATOMIC_ACQUIRE) > 0; i++)
+        usleep(10000);
     close(u->fd);
     free(u->data);
 }
@@ -674,13 +708,17 @@ static void wait_job_done(char *out, size_t cap)
 static void install_and_wait(struct upstream *u, const char *form, char *job, size_t cap, int *requests)
 {
     char *body;
-    int st, before = u ? u->requests : 0;
+    int st, i, before = u ? __atomic_load_n(&u->requests, __ATOMIC_ACQUIRE) : 0;
 
     st = request("POST", "/mgmt/pkg/install", form, &body);
     CHECK(st == 200 && !strcmp(body, "{}"));
     free(body);
     wait_job_done(job, cap);
-    if (requests) *requests = u->requests - before;
+    if (u && !u->stall_end) {
+        for (i = 0; i < 100 && __atomic_load_n(&u->conns, __ATOMIC_ACQUIRE) > 0; i++)
+            usleep(10000);
+    }
+    if (requests) *requests = __atomic_load_n(&u->requests, __ATOMIC_ACQUIRE) - before;
 }
 
 static void test_pkg_url(void)
@@ -812,6 +850,126 @@ static void test_pkg_url(void)
     CHECK(strstr(job, "\"state\":\"failed\""));
     CHECK(strstr(job, "\"error\":\"source_unreachable\""));
     (void)url;
+
+    /* URL parser supports default port 80 and percent-encoded / query paths. */
+    {
+        struct http_url parsed;
+
+        CHECK(http_url_parse("http://127.0.0.1/dir/my%20game.pkg?tok=a+b&v=1", &parsed) == 0);
+        CHECK(parsed.port == 80 && !strcmp(parsed.host, "127.0.0.1") && !strcmp(parsed.path, "/dir/my%20game.pkg?tok=a+b&v=1"));
+        CHECK(http_url_parse("http://127.0.0.1/bad%2G.pkg", &parsed) != 0);
+    }
+    /* param.json: defaultLanguage selects the matching object key (not its value) and decodes UTF-8 \uXXXX. */
+    {
+        char name[128];
+
+        mk("/user/appmeta/PPSA99999");
+        put("/user/appmeta/PPSA99999/param.json",
+            "{\"titleId\":\"PPSA99999\",\"localizedParameters\":{"
+            "\"defaultLanguage\":\"zh-Hans\","
+            "\"en-US\":{\"titleName\":\"English Title\"},"
+            "\"zh-Hans\":{\"titleName\":\"\\u4E2D\\u6587\\u6E38\\u620F\"}}}");
+        apps_title_name("PPSA99999", NULL, name, sizeof name);
+        CHECK(!strcmp(name, "\xe4\xb8\xad\xe6\x96\x87\xe6\xb8\xb8\xe6\x88\x8f"));
+    }
+}
+
+static void *concurrent_hw_worker(void *unused)
+{
+    char *body = NULL;
+    int st;
+
+    (void)unused;
+    st = request("GET", "/mgmt/hw", NULL, &body);
+    CHECK(st == 200 && body && strstr(body, "\"cores\":16"));
+    free(body);
+    return NULL;
+}
+
+static void test_hw_concurrent(void)
+{
+    pthread_t thr[4];
+    int i;
+
+    for (i = 0; i < 4; i++) CHECK(pthread_create(&thr[i], NULL, concurrent_hw_worker, NULL) == 0);
+    for (i = 0; i < 4; i++) pthread_join(thr[i], NULL);
+}
+
+static void test_profile(void)
+{
+    char *body;
+    int st;
+
+    sony_test_reset();
+    sony_test_reg_int(125829376u, 10000001);
+    sony_test_reg_text(125829632u, "User1");
+    mk("/system_data/priv/home/989681/np");
+    put("/system_data/priv/home/989681/config.dat", "ORIGCFG");
+
+    /* Info lists slot 1 unactivated */
+    st = request("GET", "/mgmt/profile/info", NULL, &body);
+    CHECK(st == 200 && strstr(body, "\"name\":\"User1\"") && strstr(body, "\"activated\":false"));
+    free(body);
+
+    /* Offline activate slot 1 with auto-derived ID */
+    st = request("POST", "/mgmt/profile/activate?slot=1", NULL, &body);
+    CHECK(st == 200 && strstr(body, "\"ok\":true") && strstr(body, "\"id\":\"0x") && strstr(body, "\"id_b64\":\""));
+    free(body);
+
+    st = request("GET", "/mgmt/profile/info", NULL, &body);
+    CHECK(st == 200 && strstr(body, "\"activated\":true") && strstr(body, "\"offline_activated\":true"));
+    free(body);
+
+    /* Backup NP state before fake sign-in */
+    st = request("POST", "/mgmt/profile/np/backup?slot=1&uid=10000001", NULL, &body);
+    CHECK(st == 200 && strstr(body, "\"created\":true"));
+    free(body);
+
+    /* Simulate np-fake-signin writing online_id + auth.dat + config.dat */
+    sony_test_reg_text(125874188u, "User1");
+    sony_test_reg_text(125874193u, "1983-04-12");
+    put("/system_data/priv/home/989681/np/auth.dat", "FAKEAUTH");
+    put("/system_data/priv/home/989681/config.dat", "FAKECFG");
+
+    st = request("GET", "/mgmt/profile/np/state?slot=1&uid=10000001", NULL, &body);
+    CHECK(st == 200 && strstr(body, "\"signed_in\":true") && strstr(body, "\"backup\":true") && strstr(body, "\"dob\":\"1983-04-12\""));
+    free(body);
+
+    /* Restore puts config.dat back and removes auth.dat */
+    st = request("POST", "/mgmt/profile/np/restore?uid=10000001", NULL, &body);
+    CHECK(st == 200 && strstr(body, "\"ok\":true") && strstr(body, "\"failed\":0"));
+    free(body);
+    CHECK(!exists("/system_data/priv/home/989681/np/auth.dat"));
+
+    /* Native NP fake sign-in: auto-backups, patches config.dat, writes auth.dat and 22 keys */
+    {
+        uint8_t auth[1200];
+        memset(auth, 0, sizeof auth);
+        auth[0] = 0x01;
+        memcpy(auth + 0x44, "TESTTOKEN0123456789", 19);
+        st = request_raw("POST", "/mgmt/profile/np/signin?slot=1&uid=10000001", auth, sizeof auth, &body);
+        CHECK(st == 200 && strstr(body, "\"ok\":true") && strstr(body, "\"backup_created\":true")
+              && strstr(body, "\"auth_written\":true") && strstr(body, "\"signed_in\":true")
+              && strstr(body, "\"dob\":\"1983-04-12\""));
+        free(body);
+    }
+    st = request("GET", "/mgmt/profile/np/state?slot=1&uid=10000001", NULL, &body);
+    CHECK(st == 200 && strstr(body, "\"signed_in\":true") && strstr(body, "\"online_id\":\"User1\"")
+          && strstr(body, "\"sub_account\":2") && strstr(body, "\"age\":38") && strstr(body, "\"backup\":true"));
+    free(body);
+    /* Restore again removes auth.dat and restores original registry */
+    st = request("POST", "/mgmt/profile/np/restore?uid=10000001", NULL, &body);
+    CHECK(st == 200 && strstr(body, "\"ok\":true") && strstr(body, "\"failed\":0"));
+    free(body);
+    CHECK(!exists("/system_data/priv/home/989681/np/auth.dat"));
+
+    /* Clear slot 1 -> native signin refuses unactivated slot */
+    st = request("POST", "/mgmt/profile/clear?slot=1", NULL, &body);
+    CHECK(st == 200 && strstr(body, "\"ok\":true"));
+    free(body);
+    st = request("POST", "/mgmt/profile/np/signin?slot=1&uid=10000001", NULL, &body);
+    CHECK(st == 409 && strstr(body, "\"error\":\"not_activated\""));
+    free(body);
 }
 
 int main(void)
@@ -829,7 +987,9 @@ int main(void)
     test_saves();
     test_rp();
     test_hw_standby();
+    test_hw_concurrent();
     test_pkg_url();
+    test_profile();
     printf("test-mgmt: ok\n");
     return 0;
 }

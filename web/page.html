@@ -133,7 +133,12 @@ input[type=checkbox]{width:15px;height:15px;margin:0;accent-color:var(--accent);
 .meter .stats{font-size:12px;line-height:1.6;text-align:right;color:var(--mut);min-width:0}
 .meter .stats div{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .meter canvas{grid-column:1/-1;width:100%;height:40px;display:block;margin-top:6px}
-.tasks{overflow-y:auto;min-height:0;max-height:260px;border-top:1px solid var(--line)}
+.dock.preparing .meter>div:first-child,.dock.preparing .meter canvas{display:none}
+.dock.preparing .meter .stats{grid-column:1/-1;text-align:left}
+.tasks{overflow-y:auto;overscroll-behavior-y:contain;min-height:0;max-height:260px;border-top:1px solid var(--line)}
+.task-actions{display:flex;justify-content:flex-end;flex:none;padding:4px 8px;border-top:1px solid var(--line)}
+.task-actions button{padding:4px 8px;font-size:12px}
+.dock-empty{color:var(--mut);font-size:12px;padding:12px 14px;border-top:1px solid var(--line)}
 .task{padding:8px 14px;border-bottom:1px solid var(--line)}
 .task:last-child{border-bottom:0}
 .task-top{display:flex;align-items:center;gap:8px;min-height:24px}
@@ -141,6 +146,10 @@ input[type=checkbox]{width:15px;height:15px;margin:0;accent-color:var(--accent);
 .task-state{font-size:12px;white-space:nowrap}
 .task .bar{height:4px;border-radius:2px;background:var(--bar);overflow:hidden;margin:5px 0 4px}
 .task .bar i{display:block;height:100%;background:var(--accent);width:0;transition:width .2s}
+.task.preparing .bar{position:relative}
+.task.preparing .bar::after{content:'';position:absolute;inset-block:0;left:0;width:30%;background:var(--accent);border-radius:inherit;animation:pkg-prepare 1.4s ease-in-out infinite alternate}
+@keyframes pkg-prepare{from{transform:translateX(0)}to{transform:translateX(233.33%)}}
+@media(prefers-reduced-motion:reduce){.task.preparing .bar::after{display:none}}
 .task-meta{font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 /* ---- dialogs, menus, notices ---- */
@@ -465,12 +474,14 @@ nav{width:100%}
 </div>
 <div class="overall"><i id="overall"></i></div>
 <div class="dock-body">
-<div class="meter">
+<div class="meter" id="transfer-meter" hidden>
 <div><div class="speed"><b id="rate">0</b><span>MB/s</span></div><div class="gbit" id="gbit">0.00 Gbit/s</div></div>
 <div class="stats"><div id="st-now">—</div><div id="st-sum">—</div></div>
 <canvas id="spark" height="40"></canvas>
 </div>
-<div class="tasks" id="tasks"></div>
+<div class="tasks" id="tasks" role="region" aria-label="传输任务列表" tabindex="0" hidden></div>
+<div class="dock-empty" id="dock-empty" hidden>没有传输任务</div>
+<div class="task-actions" id="task-actions" hidden><button class="quiet" id="clear-finished" title="清除成功、失败、已取消和已跳过的记录">清空已完成项</button></div>
 </div>
 </div>
 
@@ -489,7 +500,7 @@ nav{width:100%}
 const $=id=>document.getElementById(id);
 const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const icon=(name,cls)=>{const s=document.createElementNS('http://www.w3.org/2000/svg','svg');s.setAttribute('class','i'+(cls?' '+cls:''));const u=document.createElementNS('http://www.w3.org/2000/svg','use');u.setAttribute('href','#'+name);s.appendChild(u);return s};
-const ERRORS={not_found:'找不到这个文件或文件夹',exists:'同名项目已经存在',not_empty:'文件夹不是空的',no_space:'目标硬盘空间不够',denied:'主机拒绝了这个操作',read_only:'这个位置是只读的',other_volume:'不能跨硬盘改名',name_too_long:'名字太长',is_folder:'这是文件夹',not_folder:'这不是文件夹',busy:'正在被占用',failed:'操作失败',bad_path:'这个路径不允许操作',into_itself:'不能放进它自己里面',job_running:'已有一个复制或移动在进行',no_memory:'主机内存不足',no_thread:'主机无法启动任务',source_kept:'已复制到新位置，但删除原文件失败',length_required:'缺少长度',bad_range:'范围无效',unreachable:'连不上这台 NAS',auth:'用户名或密码不对',no_share:'NAS 上没有这个共享',timeout:'NAS 没有响应',dropped:'和 NAS 的连接断了',too_many:'最多保存 16 台 NAS',no_key:'这台主机无法加密保存密码，请用来宾登录',not_saved:'无法保存到主机',bad_request:'填写的内容有误',nas_denied:'NAS 拒绝了访问',not_pkg:'只能安装 .pkg 或 .fpkg 文件',bad_pkg:'这不是有效的 PKG 安装包',no_install_api:'当前系统环境不支持直接安装',install_refused:'主机拒绝了安装请求',install_failed:'安装包安装失败',no_rights:'插件缺少系统安装权限'};
+const ERRORS={not_found:'找不到这个文件或文件夹',exists:'同名项目已经存在',not_empty:'文件夹不是空的',no_space:'目标硬盘空间不够',denied:'主机拒绝了这个操作',read_only:'这个位置是只读的',other_volume:'不能跨硬盘改名',name_too_long:'名字太长',is_folder:'这是文件夹',not_folder:'这不是文件夹',busy:'正在被占用',failed:'操作失败',bad_path:'这个路径不允许操作',into_itself:'不能放进它自己里面',job_running:'已有一个复制或移动在进行',no_memory:'主机内存不足',no_thread:'主机无法启动任务',source_kept:'已复制到新位置，但删除原文件失败',length_required:'缺少长度',bad_range:'范围无效',unreachable:'连不上这台 NAS',auth:'用户名或密码不对',no_share:'NAS 上没有这个共享',timeout:'NAS 没有响应',dropped:'和 NAS 的连接断了',too_many:'最多保存 16 台 NAS',no_key:'这台主机无法加密保存密码，请用来宾登录',not_saved:'无法保存到主机',bad_request:'填写的内容有误',nas_denied:'NAS 拒绝了访问',not_pkg:'只能安装 .pkg 或 .fpkg 文件',bad_pkg:'这不是有效的 PKG 安装包',no_install_api:'当前系统环境不支持直接安装',install_refused:'主机拒绝了安装请求',install_failed:'安装包安装失败',no_rights:'插件缺少系统安装权限',source_changed:'源文件在安装过程中发生了变化',source_unreachable:'连不上安装包源服务器',source_failed:'读取安装包源失败',bad_url:'URL 地址格式无效',uninstall_refused:'主机拒绝了卸载请求',unbind:'解除挂载失败',nmount:'挂载目录失败',mounted:'目标路径已被其他卷挂载',files:'写入图标文件失败',bind_hides_eboot:'挂载后找不到启动文件',mkdir_app:'创建应用目录失败',mkdir_target:'创建挂载目录失败',mount_state:'检查挂载状态失败'};
 const say_error=code=>ERRORS[code]||code||'操作失败';
 const S={volumes:[],path:'',entries:[],selected:new Set(),anchor:null,sort:{key:'name',dir:1},filter:'',busy:false};
 const fmtSize=n=>{if(n<1024)return n+' B';const u=['KB','MB','GB','TB'];let i=-1;do{n/=1024;i++}while(n>=1024&&i<3);return n.toFixed(n<10?2:n<100?1:0)+' '+u[i]};
@@ -501,13 +512,13 @@ const parent=p=>p.slice(0,p.lastIndexOf('/'));
 const baseName=p=>p.slice(p.lastIndexOf('/')+1);
 const q=p=>encodeURIComponent(p);
 function withTimeout(ms){const c=new AbortController();const t=setTimeout(()=>c.abort(),ms);return{signal:c.signal,done:()=>clearTimeout(t)}}
-async function api(url,post,ms,form){const w=withTimeout(ms||30000);try{const init={method:post?'POST':'GET',cache:'no-store',signal:w.signal};if(form){init.body=Object.keys(form).map(k=>k+'='+encodeURIComponent(form[k])).join('&');init.headers={'Content-Type':'application/x-www-form-urlencoded'}}const r=await fetch(url,init);let j={};try{j=await r.json()}catch(e){if(!r.ok)j={error:'failed'}}if(!r.ok||j.error){const err=new Error(say_error(j.error));err.code=j.error;throw err}return j}finally{w.done()}}
+async function api(url,post,ms,form,{jobStatus=false}={}){const w=withTimeout(ms||30000);try{const init={method:post?'POST':'GET',cache:'no-store',signal:w.signal};if(form){init.body=Object.keys(form).map(k=>k+'='+encodeURIComponent(form[k])).join('&');init.headers={'Content-Type':'application/x-www-form-urlencoded'}}const r=await fetch(url,init);let j={};try{j=await r.json()}catch(e){if(!r.ok)j={error:'failed'}}if(!r.ok||(j.error&&!jobStatus)){const err=new Error(say_error(j.error));err.code=j.error;throw err}return j}finally{w.done()}}
 function toast(text,bad){const t=el('div','toast'+(bad?' bad':''),text);$('toasts').append(t);setTimeout(()=>t.remove(),bad?7000:3500)}
 const fail=e=>toast(e.name==='AbortError'?'主机没有响应':e.message,true);
 
 /* ---- dialogs ---- */
 let closeModal=null;
-function modal(title,build,buttons,wide){return new Promise(resolve=>{const body=$('m-body'),foot=$('m-foot');$('m-title').textContent=title;body.textContent='';foot.textContent='';$('modal').className='modal'+(wide?' wide':'');const finish=v=>{$('back').classList.remove('on');closeModal=null;resolve(v)};closeModal=()=>finish(null);const ctx=build?build(body):{};buttons.forEach(b=>{const n=el('button',b.cls||'',b.text);n.onclick=()=>finish(b.value!==undefined?b.value:ctx.value?ctx.value():true);foot.append(n)});$('back').classList.add('on');const first=body.querySelector('input');if(first){first.focus();first.select()}else{const p=foot.querySelector('.primary');if(p)p.focus()}})}
+function modal(title,build,buttons,wide){if(closeModal)closeModal();return new Promise(resolve=>{const body=$('m-body'),foot=$('m-foot');$('m-title').textContent=title;body.textContent='';foot.textContent='';$('modal').className='modal'+(wide?' wide':'');const finish=v=>{$('back').classList.remove('on');closeModal=null;resolve(v)};closeModal=()=>finish(null);const ctx=build?build(body):{};buttons.forEach(b=>{const n=el('button',b.cls||'',b.text);n.onclick=()=>finish(b.value!==undefined?b.value:ctx.value?ctx.value():true);foot.append(n)});$('back').classList.add('on');const first=body.querySelector('input');if(first){first.focus();first.select()}else{const p=foot.querySelector('.primary');if(p)p.focus()}})}
 const CANCEL={text:'取消',value:null};
 function promptName(title,value,label){return modal(title,body=>{const i=el('input');i.type='text';i.value=value;i.spellcheck=false;i.setAttribute('aria-label',title);body.append(i);i.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('m-foot').querySelector('.primary').click()}});return{value:()=>i.value.trim()}},[CANCEL,{text:label,cls:'primary'}])}
 const validName=n=>n&&n!=='.'&&n!=='..'&&!/[\/\\\x00-\x1f\x7f]/.test(n);
@@ -518,7 +529,51 @@ function pickFolder(title,label,start){return modal(title,body=>{let at=start;co
 const VOL={internal:['内置存储','drive'],m2:['M.2 扩展硬盘','chip'],'usb-extended':['USB 扩展存储','usb'],extended:['扩展存储','drive'],usb:['外接硬盘','usb']};
 const volName=v=>{const same=S.volumes.filter(o=>o.kind===v.kind);const label=(VOL[v.kind]||VOL.extended)[0];return same.length>1?label+' '+(same.indexOf(v)+1):label};
 const volOf=p=>S.volumes.find(v=>p===v.path||p.startsWith(v.path+'/'));
-async function loadVolumes(){const j=await api('/fs/volumes');S.volumes=j.volumes;const box=$('vols');box.textContent='';S.volumes.forEach(v=>{const used=v.total?Math.min(100,(v.total-v.free)/v.total*100):0;const b=el('button','vol');b.dataset.path=v.path;const top=el('div','vol-top');top.append(icon((VOL[v.kind]||VOL.extended)[1]),document.createTextNode(volName(v)));const sub=el('div','vol-sub');sub.append(el('span','mono',v.path),el('span','',v.format));const bar=el('div','usage');const fill=el('i',used>92?'full':'');fill.style.width=used.toFixed(1)+'%';bar.append(fill);b.append(top,sub,bar,el('div','vol-foot num','可用 '+fmtSize(v.free)+'，共 '+fmtSize(v.total)));b.onclick=()=>go(v.path);box.append(b)});markVolume()}
+let volumeRequest;
+function loadVolumes(){
+  if(!volumeRequest)volumeRequest=api('/fs/volumes',false,5000).then(({volumes})=>{
+    const previous=S.volumes;
+    S.volumes=volumes;
+    const box=$('vols');
+    const sameVolumes=volumes.length===previous.length&&volumes.every((v,i)=>{
+      const old=previous[i];
+      return v.path===old.path&&v.kind===old.kind&&v.format===old.format;
+    });
+    if(!sameVolumes)box.textContent='';
+    volumes.forEach((v,i)=>{
+      if(sameVolumes){
+        if(v.total!==previous[i].total||v.free!==previous[i].free)paintVolumeUsage(box.children[i],v);
+        return;
+      }
+      const b=el('button','vol');
+      b.dataset.path=v.path;
+      const top=el('div','vol-top');
+      top.append(icon((VOL[v.kind]||VOL.extended)[1]),document.createTextNode(volName(v)));
+      const sub=el('div','vol-sub');
+      sub.append(el('span','mono',v.path),el('span','',v.format));
+      const bar=el('div','usage');
+      bar.append(el('i'));
+      b.append(top,sub,bar,el('div','vol-foot num'));
+      b.onclick=()=>go(v.path);
+      paintVolumeUsage(b,v);
+      box.append(b);
+    });
+    if(!sameVolumes)markVolume();
+  }).finally(()=>{volumeRequest=null});
+  return volumeRequest;
+}
+function paintVolumeUsage(button,v){
+  const used=v.total?Math.min(100,(v.total-v.free)/v.total*100):0;
+  const fill=button.querySelector('.usage i');
+  fill.style.width=used.toFixed(1)+'%';
+  fill.classList.toggle('full',used>92);
+  button.querySelector('.vol-foot').textContent='可用 '+fmtSize(v.free)+'，共 '+fmtSize(v.total);
+}
+function refreshVisibleVolumes(){
+  if(!document.hidden&&$('view-files').classList.contains('on')&&!$('ended').classList.contains('on')){
+    loadVolumes().catch(()=>{});
+  }
+}
 function markVolume(){document.querySelectorAll('.vol').forEach(b=>{const v=volOf(S.path);b.classList.toggle('on',!!v&&v.path===b.dataset.path)})}
 
 /* ---- the list ---- */
@@ -547,12 +602,82 @@ const hideMenu=()=>$('menu').classList.remove('on');
 const VERB={upload:'上传：',download:'下载：',copy:'复制：',move:'移动：',smb:'NAS：',pkg:'安装：'};
 const CLIENT=Math.random().toString(36).slice(2,12)||'page';
 const T={tasks:[],running:false,cancel:null,samples:[],last:0,lastAt:0,hist:[],batchBytes:0,batchMs:0,timer:null,seq:0};
-function addTask(kind,name,size,run,state){const t={id:++T.seq,kind,name,size,run,done:0,state:state||'wait',node:null};T.tasks.push(t);drawTask(t);$('dock').classList.add('on');pump();return t}
+function addTask(kind,name,size,run,state,createdAt=performance.now()){const t={id:++T.seq,kind,name,size,run,createdAt,done:0,state:state||'wait',node:null};T.tasks.push(t);drawTask(t);$('dock').classList.add('on');pump();return t}
+const taskFinished=t=>t.state==='done'||t.state==='fail'||t.state==='stop'||t.state==='skip';
+function clearFinishedTasks(){
+  T.tasks=T.tasks.filter(t=>{
+    if(!taskFinished(t))return true;
+    t.node.row.remove();
+    return false;
+  });
+  if(!T.tasks.length){
+    T.samples=[];
+    showRate(0);
+    $('st-now').textContent='—';
+  }
+  totals();
+  draw();
+}
 const STATES={wait:'等待',run:'传输中',sync:'正在落盘',done:'完成',fail:'失败',skip:'已跳过',stop:'已取消'};
-function drawTask(t){if(!t.node){const row=el('div','task'),top=el('div','task-top'),name=el('span','task-name',t.name),act=el('button','quiet resume-btn','选择文件继续'),state=el('span','task-state'),x=el('button','quiet icon'),bar=el('div','bar'),meta=el('div','task-meta num');name.title=t.name;act.hidden=true;act.onclick=()=>triggerResume(t);x.append(icon('x'));x.title='取消';x.setAttribute('aria-label','取消 '+t.name);x.onclick=()=>stopTask(t);top.append(name,act,state,x);bar.append(el('i'));row.append(top,bar,meta);$('tasks').append(row);t.node={row,act,state,x,fill:bar.firstChild,meta}}const n=t.node,pct=t.size?Math.min(100,t.done/t.size*100):0;n.fill.style.width=(t.size?pct:t.state==='done'?100:0)+'%';n.meta.textContent=[fmtSize(t.size||t.done),t.rate&&t.size>=1048576?t.rate.toFixed(0)+' MB/s':'',t.sync!==undefined?'落盘 '+fmtDur(t.sync):''].filter(Boolean).join(' · ');const canResume=!!(t.resumePkg&&!T.running&&(t.state==='run'||t.state==='sync'));n.act.hidden=!canResume;n.state.textContent=t.note||(canResume?'需重选文件':t.state==='run'&&t.size?pct.toFixed(pct<10?1:0)+'%':STATES[t.state]);n.state.className='task-state '+(t.state==='done'?'good':t.state==='fail'?'bad':(t.state==='sync'||canResume)?'warn':'mut');n.state.title=t.note||'';n.x.hidden=(t.remote&&!canResume)||!(t.state==='wait'||t.state==='run'||canResume)}
+const PKG_PREPARING='正在准备安装…';
+const PKG_PREPARING_HINT='大文件的安装准备可能需要一些时间';
+const isPreparingPkg=t=>!!(t&&t.kind==='pkg'&&t.state==='run'&&t.done===0&&!t.resumePkg);
+function drawTask(t){
+  if(!t.node){
+    const row=el('div','task'),top=el('div','task-top'),name=el('span','task-name',t.name),act=el('button','quiet resume-btn','选择文件继续'),state=el('span','task-state'),x=el('button','quiet icon'),bar=el('div','bar'),meta=el('div','task-meta num');
+    name.title=t.name;
+    act.hidden=true;
+    act.onclick=()=>triggerResume(t);
+    x.append(icon('x'));
+    x.title='取消';
+    x.setAttribute('aria-label','取消 '+t.name);
+    x.onclick=()=>stopTask(t);
+    top.append(name,act,state,x);
+    bar.append(el('i'));
+    row.append(top,bar,meta);
+    const list=$('tasks');
+    let before=list.firstElementChild;
+    while(before&&Number(before.dataset.createdAt)>t.createdAt)before=before.nextElementSibling;
+    row.dataset.createdAt=String(t.createdAt);
+    list.insertBefore(row,before);
+    t.node={row,act,state,x,fill:bar.firstChild,meta};
+  }
+  const n=t.node,pct=t.size?Math.min(100,t.done/t.size*100):0;
+  const canResume=!!(t.resumePkg&&!T.running&&(t.state==='run'||t.state==='sync'));
+  const preparing=isPreparingPkg(t);
+  n.row.classList.toggle('preparing',preparing);
+  n.fill.style.width=(t.size?pct:t.state==='done'?100:0)+'%';
+  n.meta.textContent=[fmtSize(t.size||t.done),t.rate&&t.size>=1048576?t.rate.toFixed(0)+' MB/s':'',t.sync!==undefined?'落盘 '+fmtDur(t.sync):''].filter(Boolean).join(' · ');
+  n.act.hidden=!canResume;
+  n.state.textContent=t.note||(canResume?'需重选文件':preparing?PKG_PREPARING:t.state==='run'&&t.size?pct.toFixed(pct<10?1:0)+'%':STATES[t.state]);
+  n.state.className='task-state '+(t.state==='done'?'good':t.state==='fail'?'bad':(t.state==='sync'||canResume)?'warn':'mut');
+  n.state.title=t.note||'';
+  n.x.hidden=(t.remote&&!canResume)||!(t.state==='wait'||t.state==='run'||canResume);
+}
 function stopTask(t){if(t.remote&&t.resumePkg){api('/fs/cancel',true).catch(()=>{});return}if(t.state==='wait'){t.state='stop';drawTask(t)}else if(t.state==='run'&&T.cancel)T.cancel()}
-async function pump(){if(T.running)return;T.running=true;$('cancel-all').hidden=false;$('dock-close').hidden=true;T.samples=[];T.batchStart=performance.now();T.batchBytes=0;T.batchMoved=0;T.timer=setInterval(sample,250);T.last=0;for(;;){const t=T.tasks.find(x=>x.state==='wait');if(!t)break;t.state='run';T.current=t;T.started=performance.now();T.last=0;T.lastAt=T.started;drawTask(t);try{await t.run(t);if(t.state==='run'||t.state==='sync')t.state='done'}catch(e){if(e.name==='AbortError'||e.code==='canceled'){t.state='stop'}else{t.state='fail';t.note=e.message}}if(t.instant)T.batchMoved++;else T.batchBytes+=t.done;drawTask(t);T.current=null}clearInterval(T.timer);T.running=false;$('cancel-all').hidden=true;$('dock-close').hidden=false;finishBatch();refresh()}
-function totals(){const all=T.tasks.filter(x=>x.state!=='skip'&&x.state!=='stop'),total=all.reduce((s,x)=>s+x.size,0),done=all.reduce((s,x)=>s+(x.state==='done'?x.size:x.done),0);const pct=total?Math.min(100,done/total*100):0;$('overall').style.width=pct+'%';const finished=all.filter(x=>x.state==='done').length;$('st-sum').textContent=fmtSize(done)+' / '+fmtSize(total);const run=T.running||R.active;$('dock-pulse').classList.toggle('on',run);$('dock-title').textContent=run?'正在传输':T.tasks.some(x=>x.state==='fail')?'传输结束，有失败项':'传输完成';$('dock-sub').textContent=[run?$('rate').textContent+' MB/s':'',total?pct.toFixed(pct<10?1:0)+'%':'',finished+' / '+all.length+' 项'].filter(Boolean).join(' · ')}
+async function pump(){if(T.running)return;T.running=true;$('cancel-all').hidden=false;T.samples=[];T.batchStart=performance.now();T.batchBytes=0;T.batchMoved=0;T.timer=setInterval(sample,250);T.last=0;for(;;){const t=T.tasks.find(x=>x.state==='wait');if(!t)break;t.state='run';T.current=t;T.started=performance.now();T.last=0;T.lastAt=T.started;drawTask(t);totals();try{await t.run(t);if(t.state==='run'||t.state==='sync')t.state='done'}catch(e){if(e.name==='AbortError'||e.code==='canceled'){t.state='stop'}else{t.state='fail';t.note=e.message}}if(t.instant)T.batchMoved++;else T.batchBytes+=t.done;drawTask(t);T.current=null}clearInterval(T.timer);T.running=false;$('cancel-all').hidden=true;finishBatch();refresh()}
+function totals(){
+  const all=T.tasks.filter(x=>x.state!=='skip'&&x.state!=='stop');
+  const total=all.reduce((s,x)=>s+x.size,0);
+  const done=all.reduce((s,x)=>s+(x.state==='done'?x.size:x.done),0);
+  const pct=total?Math.min(100,done/total*100):0;
+  const finished=all.filter(x=>x.state==='done').length;
+  const run=T.running||R.tasks.size>0;
+  const preparing=T.running?isPreparingPkg(T.current):R.tasks.size>0&&Array.from(R.tasks.values()).every(isPreparingPkg);
+  const hasTasks=T.tasks.length>0;
+  $('dock').classList.toggle('preparing',preparing);
+  $('tasks').hidden=!hasTasks;
+  $('transfer-meter').hidden=!hasTasks;
+  $('dock-empty').hidden=hasTasks;
+  $('task-actions').hidden=!T.tasks.some(taskFinished);
+  $('dock-close').hidden=run;
+  $('overall').style.width=pct+'%';
+  $('dock-pulse').classList.toggle('on',run);
+  $('dock-title').textContent=preparing?PKG_PREPARING:run?'正在传输':!hasTasks?'传输':all.some(x=>x.state==='fail')?'传输结束，有失败项':'传输完成';
+  if(preparing)$('st-now').textContent=PKG_PREPARING_HINT;
+  $('st-sum').textContent=preparing?(total?fmtSize(total):''):hasTasks?fmtSize(done)+' / '+fmtSize(total):'';
+  $('dock-sub').textContent=[run&&!preparing?$('rate').textContent+' MB/s':'',total&&!preparing?pct.toFixed(pct<10?1:0)+'%':'',hasTasks?finished+' / '+all.length+' 项':''].filter(Boolean).join(' · ');
+}
 function sample(){const t=T.current,now=performance.now();let rate=0;if(t&&t.state==='run'){const dt=now-T.lastAt;rate=mbs(t.done-T.last,dt);T.last=t.done;T.lastAt=now;t.rate=mbs(t.done,now-T.started);drawTask(t)}T.samples.push(rate);if(T.samples.length>120)T.samples.shift();const recent=T.samples.slice(-6);const shown=recent.reduce((a,b)=>a+b,0)/recent.length;$('rate').textContent=shown>=100?shown.toFixed(0):shown.toFixed(1);$('gbit').textContent=(shown*8/1000).toFixed(2)+' Gbit/s';if(t){const left=t.size-t.done,eta=t.rate>0?left/1e6/t.rate*1000:0;$('st-now').textContent=t.state==='sync'?(t.kind==='pkg'?'正在校验并安装…':'正在落盘…'):(t.rate?t.rate.toFixed(0)+' MB/s，剩 '+fmtDur(eta):'')}totals();draw()}
 function finishBatch(){const ms=performance.now()-T.batchStart,avg=mbs(T.batchBytes,ms);$('rate').textContent=avg>=100?avg.toFixed(0):avg.toFixed(1);$('gbit').textContent=!T.batchBytes&&T.batchMoved?'同一硬盘移动，无需传输':'本批平均 '+(avg*8/1000).toFixed(2)+' Gbit/s';$('st-now').textContent='用时 '+fmtDur(ms)+(T.tasks.some(t=>t.state==='fail')?'，有失败项':'');totals();draw()}
 function draw(){const c=$('spark'),w=c.clientWidth;if(!w)return;const r=devicePixelRatio||1,h=40,accent=getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()||'#0a7c8c';if(c.width!==Math.round(w*r)){c.width=Math.round(w*r);c.height=h*r}const g=c.getContext('2d');g.setTransform(r,0,0,r,0,0);g.clearRect(0,0,w,h);const s=T.samples;if(s.length<2)return;const peak=Math.max.apply(null,s.concat([1]));const X=i=>w-(s.length-1-i)*w/119,Y=v=>h-3-(v/peak)*(h-8);g.beginPath();s.forEach((v,i)=>i?g.lineTo(X(i),Y(v)):g.moveTo(X(i),Y(v)));g.strokeStyle=accent;g.lineWidth=2;g.lineJoin='round';g.stroke();g.lineTo(w,h);g.lineTo(X(0),h);g.closePath();g.fillStyle=accent;g.globalAlpha=.14;g.fill();g.globalAlpha=1}
@@ -562,12 +687,38 @@ function upload(t,file,path,overwrite){return new Promise((resolve,reject)=>{con
 const readAll=reader=>new Promise((resolve,reject)=>{const all=[];const next=()=>reader.readEntries(batch=>{if(!batch.length)return resolve(all);all.push.apply(all,batch);next()},reject);next()});
 const asFile=entry=>new Promise((resolve,reject)=>entry.file(resolve,reject));
 async function walk(entry,prefix,out){if(entry.isFile){out.files.push({file:await asFile(entry),rel:prefix+entry.name})}else if(entry.isDirectory){out.dirs.push(prefix+entry.name);for(const c of await readAll(entry.createReader()))await walk(c,prefix+entry.name+'/',out)}}
-async function startUpload(found){const dest=S.path;if(!dest||!found.files.length&&!found.dirs.length)return;const seen=new Map();const has=async dir=>{if(!seen.has(dir)){try{seen.set(dir,new Set((await api('/fs/list?path='+q(dir))).entries.map(e=>e.name)))}catch(e){seen.set(dir,new Set())}}return seen.get(dir)};const clashes=[];for(const f of found.files){const p=join(dest,f.rel);if((await has(parent(p))).has(baseName(p)))clashes.push(f)}const total=found.files.reduce((s,f)=>s+f.file.size,0),v=volOf(dest);if(v&&total>v.free){toast('目标硬盘放不下：要 '+fmtSize(total)+'，可用 '+fmtSize(v.free),true);return}let overwrite=false,skip=new Set();if(clashes.length){const choice=await modal(clashes.length+' 个文件已经存在',body=>{body.append(el('div','','覆盖会替换原文件。上传完成前原文件不动。'));names(body,clashes.map(f=>f.rel))},[CANCEL,{text:'跳过这些',value:'skip'},{text:'全部覆盖',cls:'primary',value:'over'}]);if(!choice)return;if(choice==='over')overwrite=true;else skip=new Set(clashes)}for(const d of found.dirs.slice().sort((a,b)=>a.length-b.length))try{await api('/fs/mkdir?path='+q(join(dest,d)),true)}catch(e){if(e.code!=='exists'){toast(d+'：'+e.message,true);return}}found.files.forEach(f=>addTask('up',f.rel,f.file.size,x=>upload(x,f.file,join(dest,f.rel),overwrite),skip.has(f)?'skip':null));if(found.dirs.length&&!found.files.length)refresh()}
+async function startUpload(found){const dest=S.path;if(!dest||!found.files.length&&!found.dirs.length)return;const seen=new Map();const has=async dir=>{if(!seen.has(dir)){try{seen.set(dir,new Set((await api('/fs/list?path='+q(dir))).entries.map(e=>e.name)))}catch(e){seen.set(dir,new Set())}}return seen.get(dir)};const clashes=[];for(const f of found.files){const p=join(dest,f.rel);if((await has(parent(p))).has(baseName(p)))clashes.push(f)}let overwrite=false,skip=new Set();if(clashes.length){const choice=await modal(clashes.length+' 个文件已经存在',body=>{body.append(el('div','','覆盖会替换原文件。上传完成前原文件不动。'));names(body,clashes.map(f=>f.rel))},[CANCEL,{text:'跳过这些',value:'skip'},{text:'全部覆盖',cls:'primary',value:'over'}]);if(!choice)return;if(choice==='over')overwrite=true;else skip=new Set(clashes)}const total=found.files.reduce((s,f)=>s+(skip.has(f)?0:f.file.size),0),v=volOf(dest);if(v&&total>v.free){toast('目标硬盘放不下：要 '+fmtSize(total)+'，可用 '+fmtSize(v.free),true);return}for(const d of found.dirs.slice().sort((a,b)=>a.length-b.length))try{await api('/fs/mkdir?path='+q(join(dest,d)),true)}catch(e){if(e.code!=='exists'){toast(d+'：'+e.message,true);return}}found.files.forEach(f=>addTask('up',f.rel,f.file.size,x=>upload(x,f.file,join(dest,f.rel),overwrite),skip.has(f)?'skip':null));if(found.dirs.length&&!found.files.length)refresh()}
 async function fromDrop(items){const out={files:[],dirs:[]},entries=[];for(let i=0;i<items.length;i++){const it=items[i];if(it.kind!=='file')continue;const e=it.webkitGetAsEntry&&it.webkitGetAsEntry();if(e)entries.push(e);else{const f=it.getAsFile();if(f)out.files.push({file:f,rel:f.name})}}for(const e of entries)await walk(e,'',out);startUpload(out)}
 function fromPicker(input){const out={files:[],dirs:[]},dirs=new Set();Array.from(input.files).forEach(f=>{const rel=f.webkitRelativePath||f.name;out.files.push({file:f,rel});const parts=rel.split('/');for(let i=1;i<parts.length;i++)dirs.add(parts.slice(0,i).join('/'))});out.dirs=Array.from(dirs);input.value='';startUpload(out)}
 async function transfer(move){const list=selected();if(!list.length)return;const dest=await pickFolder((move?'移动 ':'复制 ')+list.length+' 项到',move?'移动到这里':'复制到这里',S.path);if(!dest)return;if(dest===S.path)return toast('目标就是当前文件夹',true);list.forEach(e=>{const from=join(S.path,e.name),to=join(dest,e.name);addTask(move?'move':'copy',VERB[move?'move':'copy']+e.name,e.kind==='folder'?0:e.size,t=>runJob(t,from,to,move))})}
 async function runJob(t,from,to,move){const r=await api('/fs/'+(move?'move':'copy')+'?from='+q(from)+'&to='+q(to)+'&client='+CLIENT,true);if(r.instant){t.done=t.size;t.instant=true;t.note='已完成（同一硬盘）';return}return watchJob(t)}
-async function watchJob(t){let stop=false;T.cancel=()=>{stop=true;api('/fs/cancel',true).catch(()=>{})};for(;;){await new Promise(res=>setTimeout(res,400));const j=await api('/fs/job');if(j.total)t.size=j.total;t.done=j.done;if(j.kind==='pkg'&&j.detail==='promoting'){t.state='sync';t.note='正在校验并安装…';drawTask(t)}else if(j.kind==='pkg'&&t.state==='run'){t.note=''}if(j.state==='done'){t.note='';t.rate=mbs(j.done,j.ms);return}if(j.state==='canceled'){const e=new Error('canceled');e.code='canceled';throw e}if(j.state==='failed')throw new Error(say_error(j.error)+(j.detail?'（'+j.detail+'）':''));if(stop&&j.state==='idle')return}}
+async function watchJob(t,onCancel){
+  let stop=false,misses=0;
+  T.cancel=()=>{stop=true;if(onCancel)onCancel();api('/fs/cancel',true).catch(()=>{})};
+  for(;;){
+    await new Promise(res=>setTimeout(res,400));
+    let j;
+    try{
+      j=await api('/fs/job',false,10000,undefined,{jobStatus:true});
+      misses=0;
+    }catch(e){
+      if(stop){const c=new Error('canceled');c.code='canceled';throw c}
+      if(++misses>=5)throw e;
+      continue;
+    }
+    if(j.total)t.size=j.total;
+    t.done=j.done;
+    if(j.state==='done'){t.note='';t.rate=mbs(j.done,j.ms);return}
+    if(j.state==='canceled'){const e=new Error('canceled');e.code='canceled';throw e}
+    if(j.state==='failed'){
+      const detail=j.detail&&j.detail!=='promoting'?'（'+j.detail+'）':'';
+      throw new Error(say_error(j.error)+detail);
+    }
+    if(j.kind==='pkg'&&j.detail==='promoting'){t.state='sync';t.note='正在校验并安装…';drawTask(t)}
+    else if(j.kind==='pkg'&&t.state==='run'){t.note=''}
+    if(stop&&j.state==='idle')return;
+  }
+}
 
 /* ---- NAS: browse a share and copy from it to the console ---- */
 const N={loaded:false,servers:[],id:0,share:'',path:'',entries:[],selected:new Set(),busy:false,over:'',error:''};
@@ -592,10 +743,10 @@ async function runPkg(t,id,share,path){await api('/smb/install?id='+id+'&share='
 async function pickBrowserPkg(input){const files=Array.from(input.files||[]);input.value='';if(!files.length)return;if(files.some(f=>!isPkg(f.name)))return toast('请选择 .pkg 或 .fpkg 文件',true);const items=[];for(const f of files){if(f.size<512)return toast(f.name+'：'+say_error('bad_pkg'),true);const hdr=await readSlice(f,0,128);if(hdr.length<128||hdr[0]!==0x7f||!((hdr[1]===0x43&&hdr[2]===0x4e&&hdr[3]===0x54)||(hdr[1]===0x46&&hdr[2]===0x49&&hdr[3]===0x48)||(hdr[1]===0x4c&&hdr[2]===0x49&&hdr[3]===0x48)))return toast(f.name+'：'+say_error('bad_pkg'),true);items.push({file:f,hdr})}const ok=await modal('流式安装 '+items.length+' 个本地 PKG？',body=>{body.append(el('div','','由浏览器按需向主机提供分片并直接交给 PS5 系统安装器，不在主机上保存临时安装包。安装完成前请保持本页面开启。'));names(body,items.map(x=>x.file.name+'（'+fmtSize(x.file.size)+'）'))},[CANCEL,{text:'开始安装',cls:'primary',value:true}]);if(!ok)return;items.forEach(x=>addTask('pkg',VERB.pkg+x.file.name,x.file.size,t=>runBrowserPkg(t,x.file,x.hdr)))}
 function streamBrowserLoops(file){const ctrls=new Set();let stopped=false;const stepFetch=(url,init,ms)=>{const c=new AbortController();ctrls.add(c);const tm=setTimeout(()=>c.abort(),ms);const opt=Object.assign({},init,{cache:'no-store',signal:c.signal});return fetch(url,opt).finally(()=>{clearTimeout(tm);ctrls.delete(c)})};const pull=async()=>{while(!stopped){try{const nr=await stepFetch('/pkg/browser/need',{},15000);const nj=await nr.json().catch(()=>({}));if(nj.done)return;if(nj.idle)continue;if(nj.req){const slice=file.slice(nj.offset,nj.offset+nj.len);const cr=await stepFetch('/pkg/browser/chunk?req='+nj.req,{method:'POST',body:slice},60000);await cr.arrayBuffer().catch(()=>{});if(!cr.ok&&!stopped)await new Promise(res=>setTimeout(res,100))}}catch(e){if(stopped)return;await new Promise(res=>setTimeout(res,200))}}};const done=Promise.all([pull(),pull()]);return{stop:()=>{stopped=true;ctrls.forEach(c=>c.abort())},done}}
 async function runBrowserPkg(t,file,hdr){const mtime=Math.floor((file.lastModified||0)/1000);const r=await fetch('/pkg/browser/start?name='+q(file.name)+'&size='+file.size+'&mtime='+mtime+'&client='+CLIENT,{method:'POST',cache:'no-store',body:hdr});const j=await r.json().catch(()=>({error:'failed'}));if(!r.ok||j.error){const e=new Error(say_error(j.error));e.code=j.error;throw e}return attachBrowserPull(t,file)}
-async function attachBrowserPull(t,file){const loops=streamBrowserLoops(file);T.cancel=()=>{loops.stop();api('/fs/cancel',true).catch(()=>{})};try{await watchJob(t)}finally{loops.stop();await loops.done.catch(()=>{})}}
+async function attachBrowserPull(t,file,requeue){if(requeue)await api('/pkg/browser/resume',true,5000).catch(()=>{});const loops=streamBrowserLoops(file);try{await watchJob(t,()=>loops.stop())}finally{loops.stop();await loops.done.catch(()=>{})}}
 const B={active:false,name:'',size:0,done:0,target:null,probing:false};
 function triggerResume(t){B.target=t;$('pick-resume').click()}
-async function handleResumePick(input){const file=input.files&&input.files[0];input.value='';const target=B.target;B.target=null;if(!file||!target)return;if(!isPkg(file.name)||file.size<512)return toast('请选择原 .pkg 或 .fpkg 文件',true);const hdr=await readSlice(file,0,128);if(hdr.length<128||hdr[0]!==0x7f||!((hdr[1]===0x43&&hdr[2]===0x4e&&hdr[3]===0x54)||(hdr[1]===0x46&&hdr[2]===0x49&&hdr[3]===0x48)||(hdr[1]===0x4c&&hdr[2]===0x49&&hdr[3]===0x48)))return toast(file.name+'：'+say_error('bad_pkg'),true);let st;try{st=await api('/pkg/browser/status',false,3000)}catch(e){return fail(e)}if(!st.active)return toast('主机上的安装任务已结束',true);if(file.size!==st.size)return toast('文件大小不匹配（需要 '+fmtSize(st.size)+'），请选择原安装包',true);R.suppressId=target.remoteId||null;if(target.remoteId)R.tasks.delete(target.remoteId);T.tasks=T.tasks.filter(x=>x!==target);if(target.node&&target.node.row)target.node.row.remove();B.active=false;addTask('pkg',VERB.pkg+file.name,file.size,nt=>{nt.done=st.done||0;return attachBrowserPull(nt,file)})}
+async function handleResumePick(input){const file=input.files&&input.files[0];input.value='';const target=B.target;B.target=null;if(!file||!target)return;if(!isPkg(file.name)||file.size<512)return toast('请选择原 .pkg 或 .fpkg 文件',true);const hdr=await readSlice(file,0,128);if(hdr.length<128||hdr[0]!==0x7f||!((hdr[1]===0x43&&hdr[2]===0x4e&&hdr[3]===0x54)||(hdr[1]===0x46&&hdr[2]===0x49&&hdr[3]===0x48)||(hdr[1]===0x4c&&hdr[2]===0x49&&hdr[3]===0x48)))return toast(file.name+'：'+say_error('bad_pkg'),true);let st;try{st=await api('/pkg/browser/status',false,3000)}catch(e){return fail(e)}if(!st.active)return toast('主机上的安装任务已结束',true);if(file.size!==st.size)return toast('文件大小不匹配（需要 '+fmtSize(st.size)+'），请选择原安装包',true);R.suppressId=target.remoteId||null;if(target.remoteId)R.tasks.delete(target.remoteId);T.tasks=T.tasks.filter(x=>x!==target);if(target.node&&target.node.row)target.node.row.remove();B.active=false;addTask('pkg',VERB.pkg+file.name,file.size,nt=>{nt.done=st.done||0;return attachBrowserPull(nt,file,true)},'wait',target.createdAt)}
 async function probeBrowserState(){if(B.probing||T.running)return;B.probing=true;try{const j=await api('/pkg/browser/status',false,3000);B.active=!!j.active;B.name=j.name||'';B.size=j.size||0;B.done=j.done||0;let changed=false;for(const[,t]of R.tasks){const match=B.active&&t.rawKind==='pkg';if(Boolean(t.resumePkg)!==match){t.resumePkg=match?{name:B.name,size:B.size}:null;drawTask(t);changed=true}}if(changed)totals()}catch(e){}finally{B.probing=false}}
 $('nas-add').onclick=()=>nasSave(null);$('nas-edit').onclick=()=>nasSave(nasServer());$('nas-forget').onclick=nasForget;$('nas-copy').onclick=nasCopy;$('nas-install').onclick=nasInstall;$('nas-refresh').onclick=()=>N.id?nasOpen(N.id,N.share,N.path):nasLoad();
 $('nas-all').onclick=e=>{N.selected=new Set(e.target.checked&&N.share?N.entries.map(x=>x.name):[]);nasPaint()};
@@ -627,7 +778,8 @@ $('cancel-all').onclick=()=>{T.tasks.forEach(t=>{if(t.state==='wait'){t.state='s
 function setDockMin(min){$('dock').classList.toggle('min',min);$('dock-toggle').setAttribute('aria-expanded',String(!min));try{localStorage.setItem('dock-min',min?'1':'')}catch(e){}if(!min)draw()}
 try{if(localStorage.getItem('dock-min'))setDockMin(true)}catch(e){}
 $('dock-toggle').onclick=()=>setDockMin(!$('dock').classList.contains('min'));
-$('dock-close').onclick=()=>{$('dock').classList.remove('on');T.tasks=T.tasks.filter(t=>t.state==='wait'||t.state==='run');$('tasks').textContent='';T.tasks.forEach(t=>{t.node=null;drawTask(t)})};
+$('clear-finished').onclick=()=>{clearFinishedTasks();$('dock-toggle').focus()};
+$('dock-close').onclick=()=>{$('dock').classList.remove('on');clearFinishedTasks()};
 let dragDepth=0;const hasFiles=e=>e.dataTransfer&&Array.from(e.dataTransfer.types||[]).includes('Files');
 addEventListener('dragenter',e=>{if(!hasFiles(e))return;e.preventDefault();dragDepth++;$('drop-path').textContent=S.path;$('drop').classList.add('on')});
 addEventListener('dragover',e=>{if(hasFiles(e)){e.preventDefault();e.dataTransfer.dropEffect='copy'}});
@@ -637,7 +789,7 @@ addEventListener('click',e=>{if(!e.target.closest('#menu'))hideMenu()});
 addEventListener('beforeunload',e=>{if(T.running){e.preventDefault();e.returnValue=''}});
 addEventListener('keydown',e=>{if(e.key==='Escape'){hideMenu();if(closeModal)closeModal();return}const typing=/^(INPUT|TEXTAREA)$/.test(e.target.tagName);if(typing||closeModal||!$('view-files').classList.contains('on'))return;if(e.key==='Delete')removeSelected();else if(e.key==='F2')renameOne();else if((e.ctrlKey||e.metaKey)&&e.key==='a'&&$('view-files').classList.contains('on')){e.preventDefault();S.selected=new Set(S.shown.map(x=>x.name));paint()}else if(e.key==='Backspace'&&volOf(S.path)&&volOf(S.path).path!==S.path){e.preventDefault();go(parent(S.path))}});
 const TABS=['files','nas','fwd','bench','about'];
-function showTab(name){if(name==='nas'&&!N.loaded)nasLoad();if(name==='fwd')fwdLoad();TABS.forEach(n=>{$('tab-'+n).setAttribute('aria-selected',n===name);$('view-'+n).classList.toggle('on',n===name)})}
+function showTab(name){if(name==='nas'&&!N.loaded)nasLoad();if(name==='fwd')fwdLoad();TABS.forEach(n=>{$('tab-'+n).setAttribute('aria-selected',n===name);$('view-'+n).classList.toggle('on',n===name)});if(name==='files')refreshVisibleVolumes()}
 TABS.forEach(n=>$('tab-'+n).onclick=()=>showTab(n));
 document.querySelectorAll('.toc a').forEach(a=>a.onclick=e=>{e.preventDefault();const t=document.querySelector(a.getAttribute('href'));if(t)t.scrollIntoView({behavior:'smooth',block:'start'})});
 function setTheme(t){document.documentElement.dataset.theme=t;try{localStorage.setItem('theme',t)}catch(e){}}
@@ -652,7 +804,7 @@ $('disk-go').onclick=disks;
 /* ---- what other pages and computers are moving ---- */
 const R={seen:new Set(),tasks:new Map(),at:0,fails:0,first:true,tick:0,active:false,busy:false,suppressId:null};
 function showRate(shown){$('rate').textContent=shown>=100?shown.toFixed(0):shown.toFixed(1);$('gbit').textContent=(shown*8/1000).toFixed(2)+' Gbit/s'}
-function remote(list){const now=performance.now(),live=new Set();let moved=0,active=0,again=false,hasRemotePkg=false;for(const x of list){live.add(x.id);if(x.client===CLIENT||x.id===R.suppressId)continue;let t=R.tasks.get(x.id);if(!t){if(R.seen.has(x.id))continue;R.seen.add(x.id);if(x.state!=='active'){again=!R.first;continue}t={id:'r'+x.id,remoteId:x.id,rawKind:x.kind,kind:x.kind==='upload'?'up':x.kind,name:(VERB[x.kind]||'')+x.name,size:x.size,done:x.done,state:'run',remote:true,resumePkg:null,node:null};T.tasks.push(t);R.tasks.set(x.id,t);$('dock').classList.add('on')}moved+=Math.max(0,x.done-t.done);t.size=x.size;t.done=x.done;t.rate=mbs(x.done,x.ms);if(x.state==='active'){active++;if(x.kind==='pkg')hasRemotePkg=true;t.state=(x.kind==='upload'||x.kind==='pkg')&&x.size&&x.done>=x.size?'sync':'run';if(B.active&&x.kind==='pkg'&&!T.running)t.resumePkg={name:B.name,size:B.size};else t.resumePkg=null}else{t.resumePkg=null;if(!t.size)t.size=t.done;t.state=x.state==='done'?'done':'fail';if(t.state==='fail')t.note='已中断';R.tasks.delete(x.id);again=true}drawTask(t)}if(R.suppressId&&!live.has(R.suppressId))R.suppressId=null;for(const[id,t]of R.tasks)if(!live.has(id)){t.resumePkg=null;t.state='fail';t.note='已中断';drawTask(t);R.tasks.delete(id);again=true}if(hasRemotePkg&&!T.running&&!B.probing)probeBrowserState();else if(!hasRemotePkg)B.active=false;const dt=now-R.at;R.at=now;if(!T.running){if(active){T.samples.push(dt>0?moved/dt/1000:0);if(T.samples.length>120)T.samples.shift();const recent=T.samples.slice(-3);showRate(recent.reduce((a,b)=>a+b,0)/recent.length);$('st-now').textContent=active+' 个传输进行中';$('dock-close').hidden=true;totals();draw()}else if(R.active){showRate(0);$('st-now').textContent='已完成';$('dock-close').hidden=false;totals();draw()}}R.active=active>0;R.first=false;if(again&&!T.running)refresh()}
+function remote(list){const now=performance.now(),live=new Set();let moved=0,active=0,again=false,hasRemotePkg=false;for(const x of list.slice().sort((a,b)=>a.id-b.id)){live.add(x.id);if(x.client===CLIENT||x.id===R.suppressId)continue;let t=R.tasks.get(x.id);if(!t){if(R.seen.has(x.id))continue;R.seen.add(x.id);if(x.state!=='active'){again=!R.first;continue}t={id:'r'+x.id,createdAt:now-x.ms,remoteId:x.id,rawKind:x.kind,kind:x.kind==='upload'?'up':x.kind,name:(VERB[x.kind]||'')+x.name,size:x.size,done:x.done,state:'run',remote:true,resumePkg:null,node:null};T.tasks.push(t);R.tasks.set(x.id,t);$('dock').classList.add('on')}moved+=Math.max(0,x.done-t.done);t.size=x.size;t.done=x.done;t.rate=mbs(x.done,x.ms);if(x.state==='active'){active++;if(x.kind==='pkg')hasRemotePkg=true;t.state=(x.kind==='upload'||x.kind==='pkg')&&x.size&&x.done>=x.size?'sync':'run';if(B.active&&x.kind==='pkg'&&!T.running)t.resumePkg={name:B.name,size:B.size};else t.resumePkg=null}else{t.resumePkg=null;if(!t.size)t.size=t.done;t.state=x.state==='done'?'done':'fail';if(t.state==='fail')t.note='已中断';R.tasks.delete(x.id);again=true}drawTask(t)}if(R.suppressId&&!live.has(R.suppressId))R.suppressId=null;for(const[id,t]of R.tasks)if(!live.has(id)){t.resumePkg=null;t.state='fail';t.note='已中断';drawTask(t);R.tasks.delete(id);again=true}if(hasRemotePkg&&!T.running&&!B.probing)probeBrowserState();else if(!hasRemotePkg)B.active=false;const dt=now-R.at;R.at=now;if(!T.running){if(active){T.samples.push(dt>0?moved/dt/1000:0);if(T.samples.length>120)T.samples.shift();const recent=T.samples.slice(-3);showRate(recent.reduce((a,b)=>a+b,0)/recent.length);$('st-now').textContent=active+' 个传输进行中';totals();draw()}else if(R.active){showRate(0);$('st-now').textContent='已完成';totals();draw()}}R.active=active>0;R.first=false;if(again&&!T.running)refresh()}
 async function poll(){if(document.hidden||R.busy||$('ended').classList.contains('on'))return;R.busy=true;try{const j=await api('/fs/transfers',false,5000);remote(j.transfers);if(R.fails>=3||++R.tick%(S.mode==='fallback'||(S.mode==='usb'&&onNative())?2:10)===0)loadInfo();if(R.tick%2===0&&$('view-fwd').classList.contains('on'))fwdLoad();R.fails=0}catch(e){if(++R.fails===3){$('net').textContent=S.nativeOrigin&&!onNative()?'已断开，正在尝试主机网络…':'已断开';$('net-dot').classList.remove('on');$('net-dot').classList.add('off')}if(R.fails>=3&&R.fails%3===0&&S.nativeOrigin&&!onNative())hop(S.nativeOrigin)}R.busy=false}
 /* With a USB adapter the page is on the adapter's address while it has a network, else on
    the console's own (port 9190). An open page follows it, once nothing is being sent; the
@@ -667,13 +819,14 @@ $('end').onclick=end;
 /* ---- the icon ---- */
 const TILE={idle:'图标：未添加',working:'图标：处理中',installed:'图标：已在主屏幕',removed:'图标：已移除',failed:'图标：未能添加'};
 async function tile(){try{const j=await api('/tile/status');S.tile=j;$('tile-text').textContent=TILE[j.state]||'图标';if(j.state==='working')setTimeout(tile,2000)}catch(e){}}
-$('tile-chip').onclick=async()=>{await tile();const on=S.tile&&S.tile.state==='installed';const failed=S.tile&&S.tile.state==='failed';const choice=await modal('主屏幕图标',body=>{body.append(el('div','',on?'插件运行时可从图标打开本页。主机重启后需重新运行插件。':failed?'添加失败：'+S.tile.error:'添加后可从主机主屏幕打开本页。'))},on?[CANCEL,{text:'从主机移除',value:'remove'}]:[CANCEL,{text:'添加到主屏幕',cls:'primary',value:'add'}]);if(!choice)return;try{if(choice==='remove'){const j=await api('/tile/remove',true,60000);toast(j.state==='removed'?'图标已移除':'移除失败：'+j.error,j.state!=='removed')}else await api('/tile/install',true)}catch(e){fail(e)}tile()};
+$('tile-chip').onclick=async()=>{await tile();const on=S.tile&&S.tile.state==='installed';const failed=S.tile&&S.tile.state==='failed';const choice=await modal('主屏幕图标',body=>{body.append(el('div','',on?'插件运行时可从图标打开本页。主机重启后需重新运行插件。':failed?'添加失败：'+say_error(S.tile.error):'添加后可从主机主屏幕打开本页。'))},on?[CANCEL,{text:'从主机移除',value:'remove'}]:[CANCEL,{text:'添加到主屏幕',cls:'primary',value:'add'}]);if(!choice)return;try{if(choice==='remove'){const j=await api('/tile/remove',true,60000);toast(j.state==='removed'?'图标已移除':'移除失败：'+say_error(j.error),j.state!=='removed')}else await api('/tile/install',true)}catch(e){fail(e)}tile()};
 
 /* ---- start ---- */
 const RATES=[[1000,'1G'],[2500,'2.5G'],[5000,'5G'],[10000,'10Gbps']];
 function loadInfo(){return fetch('/api/info').then(r=>r.json()).then(j=>{const n=$('net');S.mode=j.mode;S.native=j.mode==='native';S.fallback=j.mode==='fallback';S.ip=j.ip;S.nativePort=j.native_port;S.usbOrigin=j.usb_ip?'http://'+j.usb_ip:'';S.nativeOrigin=j.native_ip&&!S.native?'http://'+j.native_ip+':'+j.native_port:'';$('about-version').textContent='版本 '+j.version+(S.native?' · 主机网络':' · USB 网卡');if($('view-fwd').classList.contains('on'))fwdDraw();if(S.native||S.fallback){n.textContent=j.ip+':'+j.port+' · 主机网络'+(S.fallback?'（'+(j.link_mbps?'网卡未获取到 IP':'网线未连接')+'）':'')+' · v'+j.version}else{n.textContent=j.ip+' · ';RATES.filter(([m])=>!j.max_mbps||m<=j.max_mbps).forEach(([m,label],i)=>{if(i)n.append('/');n.append(m===j.link_mbps?el('b','',label):el('span','off-rate',label))});if(j.link_mbps&&j.link_mbps<1000)n.append(' · ',el('b','',j.link_mbps+'M'));n.append(' · v'+j.version)}$('net-dot').classList.remove('off');$('net-dot').classList.add('on');if(j.mode==='usb'&&onNative()&&S.usbOrigin)hop(S.usbOrigin);else if(S.fallback&&!onNative()&&S.nativeOrigin)hop(S.nativeOrigin)}).catch(()=>{$('net').textContent='连接失败';$('net-dot').classList.remove('on');$('net-dot').classList.add('off')})}
 loadInfo();
-(async()=>{try{await loadVolumes();const h=decodeURI(location.hash.slice(1));const start=h&&volOf(h)?h:S.volumes[0]&&S.volumes[0].path;if(start)await go(start);else $('count').textContent='没有找到存储位置'}catch(e){fail(e)}tile();poll();setInterval(poll,1000)})();
+document.addEventListener('visibilitychange',refreshVisibleVolumes);
+(async()=>{try{await loadVolumes();const h=decodeURI(location.hash.slice(1));const start=h&&volOf(h)?h:S.volumes[0]&&S.volumes[0].path;if(start)await go(start);else $('count').textContent='没有找到存储位置'}catch(e){fail(e)}tile();poll();setInterval(poll,1000);setInterval(refreshVisibleVolumes,5000)})();
 </script>
 </body>
 </html>

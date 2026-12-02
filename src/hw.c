@@ -5,6 +5,7 @@
  * page and marker fill, as the difference between client calls. */
 #include "hw.h"
 #include "apps.h"
+#include "crash.h"
 #include "mgmt.h"
 #include "sony.h"
 #include "mp1_clock.h"
@@ -168,10 +169,23 @@ static void number_or_null(struct jbuf *j, const char *key, double value, int va
 
 static int sysctl_u64(const char *name, uint64_t *out)
 {
-    size_t size = sizeof *out;
+    unsigned char raw[8];
+    size_t size = sizeof raw;
 
-    if (sysctlbyname(name, out, &size, NULL, 0) != 0) return -1;
-    return 0;
+    *out = 0;
+    if (sysctlbyname(name, raw, &size, NULL, 0) != 0) return -1;
+    if (size == sizeof(uint32_t)) {
+        uint32_t value = 0;
+
+        memcpy(&value, raw, sizeof value);
+        *out = value;
+        return 0;
+    }
+    if (size == sizeof(uint64_t)) {
+        memcpy(out, raw, sizeof *out);
+        return 0;
+    }
+    return -1;
 }
 
 static int sysctl_int(const char *name, int *out)
@@ -248,11 +262,13 @@ static int list_pids(int *out, int cap)
         free(buf);
         return -1;
     }
-    for (ptr = buf; ptr < buf + size && n < cap;) {
-        int record = *(int *)ptr;
+    for (ptr = buf; (size_t)(ptr - buf) + sizeof(int) <= size && n < cap;) {
+        int record = 0, pid = 0;
 
+        memcpy(&record, ptr, sizeof record);
         if (record < KINFO_STRUCT_MINSIZE || (size_t)(ptr - buf) + (size_t)record > size) break;
-        out[n++] = *(int *)(ptr + KINFO_PID_OFFSET);
+        memcpy(&pid, ptr + KINFO_PID_OFFSET, sizeof pid);
+        out[n++] = pid;
         ptr += record;
     }
     free(buf);
@@ -323,13 +339,17 @@ static int route_hw(struct http_stream *stream)
     fan2_fn fan_fn = (fan2_fn)sony_sym(NULL, "sceKernelGetCurrentFanDuty");
     char model[1024] = "", game_id[10] = "", game_name[256] = "";
     int cores = 0, clock_cores = 0, load = -1, fan_q10 = -1, freq_mhz = 0;
-    uint64_t total = 0, used = 0, direct = 0, swap = 0, wired = 0, flips = 0, now = now_us(), elapsed;
+    uint64_t total = 0, used = 0, direct = 0, swap = 0, wired = 0, flips = 0, now = 0, elapsed;
     double temp = 0, soc = 0, watts = -1, fps = -1;
     int has_temp = 0, has_soc = 0, has_power = 0, has_fan = 0, has_direct = 0, has_total = 0, has_used = 0;
     int has_load = 0, has_freq = 0, has_fps = 0, has_swap = 0, has_wired = 0, game;
     const char *mem_source = "";
     struct jbuf j;
     struct sample current;
+
+    /* Serialize telemetry sampling under g_hw_lock so g_fps_block, g_fps_fd,
+     * g_prev, and HW_GUARD never race across concurrent /mgmt/hw polls. */
+    pthread_mutex_lock(&g_hw_lock);
 
     /* No sony_lock around the sceKernel* getters: a wedged one would otherwise
      * block every AppInstUtil call. Each is fault-guarded instead. */
@@ -571,8 +591,8 @@ static int route_hw(struct http_stream *stream)
 
     game = running_game(game_id);
     if (game && read_flips(&flips) == 0) has_fps = 1;
+    now = now_us();
 
-    pthread_mutex_lock(&g_hw_lock);
     memset(&current, 0, sizeof current);
     current.us = now;
     current.has_flips = has_fps;

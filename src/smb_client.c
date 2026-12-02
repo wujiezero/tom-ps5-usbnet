@@ -121,8 +121,8 @@ static struct smb2_context *attempt(const struct smb_server *server, const char 
     else snprintf(address, sizeof address, "%s", server->host);
     pthread_mutex_lock(&g_lock);
     context = smb2_init_context();
+    pthread_mutex_unlock(&g_lock);
     if (!context) {
-        pthread_mutex_unlock(&g_lock);
         *error = SMB_NO_MEMORY;
         return NULL;
     }
@@ -132,6 +132,7 @@ static struct smb2_context *attempt(const struct smb_server *server, const char 
     smb2_set_user(context, user);
     smb2_set_password(context, anonymous ? NULL : server->password);
     if (server->domain[0]) smb2_set_domain(context, server->domain);
+    /* smb_net_use_lwip is thread-local, so blocking connects do not serialize other NAS sessions. */
     smb_net_use_lwip(lwip);
     rc = smb2_connect_share(context, address, share, user);
     smb_net_use_lwip(0);
@@ -139,11 +140,9 @@ static struct smb2_context *attempt(const struct smb_server *server, const char 
         int code = from_status((uint32_t)smb2_get_nterror(context));
 
         *error = code ? code : rc == -ETIMEDOUT ? SMB_TIMEOUT : SMB_UNREACHABLE;
-        smb2_destroy_context(context);
-        pthread_mutex_unlock(&g_lock);
+        destroy(context);
         return NULL;
     }
-    pthread_mutex_unlock(&g_lock);
     smb2_set_timeout(context, REQUEST_SECONDS);
     *error = 0;
     return context;

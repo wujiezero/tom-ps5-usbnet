@@ -1,0 +1,6 @@
+# Upstream lwIP 2.2.x intentionally performs lockless fast-path reads/writes of
+# netconn->flags and netconn->pending_err in api_lib.c / api_msg.c.
+race:sent_tcp
+race:netconn_err
+race:netconn_write_vectors_partly
+

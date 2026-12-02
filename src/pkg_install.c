@@ -410,6 +410,11 @@ static void *pkg_url_thread(void *arg)
     int err;
 
     err = http_fetch_probe(&j->url, &size, etag, sizeof etag, modified, sizeof modified, hdr);
+    if (files_job_canceled()) {
+        files_job_end("canceled");
+        free(j);
+        return NULL;
+    }
     if (err) {
         files_job_end(err == HTTP_FETCH_UNREACHABLE ? "source_unreachable" : err == HTTP_FETCH_CHANGED ? "source_changed" : "source_failed");
         free(j);
@@ -468,8 +473,8 @@ int pkg_install_url_route(const struct http_request *r, struct http_stream *stre
         free(body);
         return url_error(stream, 409, "busy");
     }
-    if (read_form_body(r, stream, body, 2048) != 0 || http_query_text(body, "url", url_text, sizeof url_text) != 0 ||
-        http_query_text(body, "name", name, sizeof name) < -1) {
+    if (read_form_body(r, stream, body, 2048) != 0 || http_form_text(body, "url", url_text, sizeof url_text) != 0 ||
+        http_form_text(body, "name", name, sizeof name) < 0) {
         free(body);
         return url_error(stream, 400, "bad_request");
     }
@@ -636,6 +641,11 @@ static int browser_start(const struct http_request *r, struct http_stream *strea
     j->mtime = mtime;
     parse_client_q(r, client);
     pthread_mutex_lock(&g_browser_lock);
+    if (g_browser_starting || g_browser_stream) {
+        pthread_mutex_unlock(&g_browser_lock);
+        free(j);
+        return error_json(stream, 409, "job_running");
+    }
     g_browser_starting = 1;
     pthread_mutex_unlock(&g_browser_lock);
     result = files_job_run(stream, "pkg", j->label, NULL, client, pkg_browser_thread, j, &started);
@@ -747,6 +757,16 @@ static int browser_status(struct http_stream *stream)
     return http_respond(stream, 200, "application/json", json);
 }
 
+static int browser_resume(struct http_stream *stream)
+{
+    struct pkg_stream *st = browser_stream_acquire();
+
+    if (!st) return error_json(stream, 409, "canceled");
+    pkg_stream_pull_requeue(st);
+    browser_stream_release();
+    return http_respond(stream, 200, "application/json", "{}");
+}
+
 int pkg_install_route(const struct http_request *r, struct http_stream *stream)
 {
     const char *path = r->path;
@@ -755,6 +775,7 @@ int pkg_install_route(const struct http_request *r, struct http_stream *stream)
     if (strncmp(path, "/pkg/browser/", 13)) return HTTP_NOT_MINE;
     path += 13;
     if (post && !strcmp(path, "start")) return browser_start(r, stream);
+    if (post && !strcmp(path, "resume")) return browser_resume(stream);
     if (!post && !strcmp(path, "status")) return browser_status(stream);
     if (!post && !strcmp(path, "need")) return browser_need(stream);
     if (post && !strcmp(path, "chunk")) return browser_chunk(r, stream);

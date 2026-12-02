@@ -20,6 +20,7 @@
 #include "local_http.h"
 #include "log.h"
 #include "mgmt.h"
+#include "mp1_clock.h"
 #include "net.h"
 #include "pkg_install.h"
 #include "pkg_stream.h"
@@ -44,6 +45,7 @@
 #ifndef LINK_WAIT_MS
 #define LINK_WAIT_MS 15000L
 #endif
+#define LINK_STABLE_MS 1500L
 #define ADDRESS_WAIT_MS 40000L
 #define LINK_SETTLE_US 1000000
 #define LINK_POLL_MS 1000L
@@ -106,15 +108,18 @@ static const char *chip_name(void)
 static int info(void *context, char *out, size_t capacity)
 {
     char usb_ip[16], native_ip[16];
-    int usb;
+    unsigned link_mbps;
+    int usb, link_up;
 
     (void)context;
     pthread_mutex_lock(&g_lock);
     memcpy(usb_ip, g.lease.ip, sizeof usb_ip);
     memcpy(native_ip, g.native_ip, sizeof native_ip);
     usb = g.usb_ok;
+    link_up = g.link_up;
+    link_mbps = g.link_mbps;
     pthread_mutex_unlock(&g_lock);
-    if (!g.native && !usb && g.link_up) {
+    if (!g.native && !usb && link_up) {
         struct net_lease lease;         /* the address came before the main loop saw it */
 
         if (net_address(&lease) == 0) {
@@ -123,16 +128,21 @@ static int info(void *context, char *out, size_t capacity)
         }
     }
     snprintf(out, capacity, "{\"name\":\"" APP_NAME "\",\"version\":\"" APP_VERSION "\",\"mode\":\"%s\",\"adapter\":\"%s\",\"ip\":\"%s\","
-        "\"port\":%d,\"link_mbps\":%u,\"max_mbps\":%u,\"api\":1,\"features\":[\"apps\",\"saves\",\"standby\",\"pkg_url\",\"hw\",\"rp_pin\"],\"usb_ip\":\"%s\",\"native_ip\":\"%s\",\"native_port\":%d}",
+        "\"port\":%d,\"link_mbps\":%u,\"max_mbps\":%u,\"api\":1,\"features\":[\"apps\",\"saves\",\"standby\",\"pkg_url\",\"hw\",\"rp_pin\",\"profile\",\"np_signin\"],\"usb_ip\":\"%s\",\"native_ip\":\"%s\",\"native_port\":%d}",
         g.native ? "native" : usb ? "usb" : "fallback", chip_name(), usb ? usb_ip : native_ip, usb ? 80 : TILE_PORT,
-        g.native || !g.link_up ? 0 : g.link_mbps, g.native ? 0 : vnd_regs_max_mbps(), g.native ? "" : usb_ip, native_ip, TILE_PORT);
+        g.native || !link_up ? 0 : link_mbps, g.native ? 0 : vnd_regs_max_mbps(), g.native ? "" : usb_ip, native_ip, TILE_PORT);
     return 0;
+}
+
+static void stop_signal(void)
+{
+    __atomic_store_n(&g.stop, 1, __ATOMIC_RELAXED);
 }
 
 static void stop(void *context)
 {
     (void)context;
-    __atomic_store_n(&g.stop, 1, __ATOMIC_RELAXED);
+    stop_signal();
 }
 
 static void log_file_line(const char *line)
@@ -207,15 +217,21 @@ static void watch_link(long t)
     mbps = rtl_phy_mbps(status);
     if (up == g.link_up) {
         if (up && mbps != g.link_mbps) {
-            say("link now %u Mbit/s, was %u", mbps, g.link_mbps);
+            unsigned prev = g.link_mbps;
+
+            pthread_mutex_lock(&g_lock);
             g.link_mbps = mbps;
+            pthread_mutex_unlock(&g_lock);
+            say("link now %u Mbit/s, was %u", mbps, prev);
             checkpoint();
         }
         return;
     }
+    pthread_mutex_lock(&g_lock);
     g.link_up = up;
+    if (up) g.link_mbps = mbps;
+    pthread_mutex_unlock(&g_lock);
     if (up) {
-        g.link_mbps = mbps;
         say("link up, %u Mbit/s", mbps);
         if (vnd_regs_enabled() == 0) say("the MAC is no longer enabled: the chip reset itself, replug the adapter");
     } else {
@@ -226,19 +242,36 @@ static void watch_link(long t)
     checkpoint();
 }
 
-/* Waits for the chip's fastest rate, which a link that comes up slower can still reach
- * while negotiating. */
+/* Waits for the chip's fastest rate, or returns early once a lower negotiated rate
+ * stays stable for LINK_STABLE_MS (e.g. a 10G adapter on a 1G/2.5G switch). */
 static int wait_for_link(void)
 {
-    long started = now_ms();
+    long started = now_ms(), up_since = 0;
+    unsigned last_mbps = 0;
     int up = 0;
 
-    while (now_ms() - started < LINK_WAIT_MS && !vnd_gone()) {
+    while (now_ms() - started < LINK_WAIT_MS && !vnd_gone() && !__atomic_load_n(&g.stop, __ATOMIC_RELAXED)) {
         uint16_t status = vnd_regs_phy_status();
 
         if (rtl_phy_link(status)) {
-            up = 1;
-            if (rtl_phy_mbps(status) >= vnd_regs_max_mbps()) break;
+            unsigned mbps = rtl_phy_mbps(status);
+            long now = now_ms();
+
+            if (mbps >= vnd_regs_max_mbps()) {
+                up = 1;
+                break;
+            }
+            if (!up || mbps != last_mbps) {
+                up = 1;
+                last_mbps = mbps;
+                up_since = now;
+            } else if (now - up_since >= LINK_STABLE_MS) {
+                break;
+            }
+        } else {
+            up = 0;
+            up_since = 0;
+            last_mbps = 0;
         }
         usleep(100000);
     }
@@ -449,12 +482,16 @@ static void run_network(void)
 
     vnd_configure(&joining);
     if (wait_for_link() == 0) {
+        unsigned mbps = rtl_phy_mbps(vnd_regs_phy_status());
+
+        pthread_mutex_lock(&g_lock);
         g.link_up = 1;
-        g.link_mbps = rtl_phy_mbps(vnd_regs_phy_status());
+        g.link_mbps = mbps;
+        pthread_mutex_unlock(&g_lock);
         vnd_regs_mark_link(1);
         net_link(1);
         usleep(LINK_SETTLE_US);
-        say("link up, %u Mbit/s", g.link_mbps);
+        say("link up, %u Mbit/s", mbps);
     } else {
         say("no Ethernet link");
     }
@@ -490,7 +527,6 @@ static void run_network(void)
     if (g.forwarding) forward_stop();
     files_stop();
     local_http_stop();
-    net_stop();
 }
 
 /* The one configuration whose only interface is the vendor's. */
@@ -564,10 +600,14 @@ static void run(struct adapter *a)
         return;
     }
     if (vnd_open(a->fd, g.chip, g.bulk_in, g.bulk_out, &hooks) == 0) {
-        if (net_start(g.mac, &link) != 0) say("the network stack did not start: errno %d", errno);
-        else if (vnd_start() == 0) run_network();
+        if (net_start(g.mac, &link) != 0) {
+            say("the network stack did not start: errno %d", errno);
+        } else {
+            if (vnd_start() == 0) run_network();
+            net_stop();
+        }
     }
-    vnd_regs_stop();
+    if (!vnd_gone()) vnd_regs_stop();
     vnd_close();
 }
 
@@ -616,7 +656,8 @@ static int run_native(void)
     smb_client_use_adapter(0);
     forward_set_store(FORWARD_STORE);   /* edited here, used with an adapter */
     crash_stage("taking rights");
-    if (tile_elevate() == 0) {
+    g.elevated = tile_elevate() == 0;
+    if (g.elevated) {
         files_sweep();
         apps_remount_start();
     }
@@ -626,7 +667,7 @@ static int run_native(void)
         return 1;
     }
     announce();
-    tile_resume();
+    if (g.elevated) tile_resume();
     crash_stage("serving");
     while (!__atomic_load_n(&g.stop, __ATOMIC_RELAXED)) {
         long w, m;
@@ -657,6 +698,8 @@ int main(void)
 
     signal(SIGPIPE, SIG_IGN);           /* the loader's socket may already be gone */
     if (log_open() != 0) console_line("no log file: errno %d", errno);
+    mp1_clocks_set_log(log_file_line);
+    crash_set_stop(stop_signal);
     crash_log_start();
     log_firmware();
     notify("正在启动");

@@ -17,6 +17,7 @@ static uint16_t le16(const uint8_t *p)
     return (uint16_t)(p[0] | (p[1] << 8));
 }
 
+#ifndef NCM_DESC_ONLY
 static uint32_t le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -33,6 +34,7 @@ static void put_le32(uint8_t *p, uint32_t v)
     put_le16(p, (uint16_t)v);
     put_le16(p + 2, (uint16_t)(v >> 16));
 }
+#endif
 
 static int find_function(const uint8_t *d, size_t n, unsigned subclass, struct ncm_function *out)
 {
@@ -103,6 +105,7 @@ int ncm_find_ecm_function(const uint8_t *d, size_t n, struct ncm_function *out)
     return find_function(d, n, CDC_SUBCLASS_ECM, out);
 }
 
+#ifndef NCM_DESC_ONLY
 int ncm_parse_parameters(const uint8_t *d, size_t n, struct ncm_parameters *out)
 {
     if (!d || !out) return NCM_EINVAL;
@@ -165,6 +168,7 @@ int ncm_parse_block(const uint8_t *d, size_t n, struct ncm_datagram *out,
     block->dropped = dropped;
     return NCM_OK;
 }
+#endif
 
 static int hex_digit(unsigned c)
 {
@@ -194,6 +198,7 @@ int ncm_parse_mac_string(const uint8_t *d, size_t n, uint8_t mac[6])
     return NCM_OK;
 }
 
+#ifndef NCM_DESC_ONLY
 static size_t round_up(size_t value, size_t multiple)
 {
     return (value + multiple - 1) / multiple * multiple;
@@ -262,3 +267,4 @@ int ncm_parse_notification(const uint8_t *d, size_t n, struct ncm_notification *
     }
     return NCM_OK;
 }
+#endif

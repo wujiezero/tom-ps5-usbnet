@@ -38,6 +38,7 @@
 #define STREAM_BROWSER_CHUNK (4 * 1024 * 1024)
 #define STREAM_PULL_SLOTS 4
 #define STREAM_PULL_WAIT_MS 180000
+#define STREAM_PULL_INFLIGHT_MS 15000L
 
 enum pull_state { PULL_FREE, PULL_NEEDED, PULL_INFLIGHT, PULL_READY, PULL_ERROR };
 
@@ -47,6 +48,7 @@ struct pull_slot {
     uint64_t offset;
     size_t len;
     uint8_t *data;
+    long inflight_since;
 };
 
 struct smb_slot {
@@ -103,6 +105,14 @@ struct stream_worker_arg {
     struct pkg_stream *st;
     int fd;
 };
+
+static long stream_mono_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
 
 static void wipe(void *p, size_t n)
 {
@@ -507,14 +517,29 @@ static int stream_range_from_browser(struct pkg_stream *st, int fd, uint64_t off
         st->pulls[idx].offset = offset;
         st->pulls[idx].len = ask;
         st->pulls[idx].data = NULL;
+        st->pulls[idx].inflight_since = 0;
         pthread_cond_broadcast(&st->pull_cond);
 
-        clock_gettime(CLOCK_REALTIME, &dl);
-        dl.tv_sec += STREAM_PULL_WAIT_MS / 1000;
-        while (!__atomic_load_n(&st->stop, __ATOMIC_RELAXED) && (st->pulls[idx].state == PULL_NEEDED || st->pulls[idx].state == PULL_INFLIGHT)) {
-            if (pthread_cond_timedwait(&st->pull_cond, &st->pull_lock, &dl) == ETIMEDOUT) {
-                err = 1;
-                break;
+        {
+            long deadline_ms = stream_mono_ms() + STREAM_PULL_WAIT_MS;
+
+            while (!__atomic_load_n(&st->stop, __ATOMIC_RELAXED) &&
+                (st->pulls[idx].state == PULL_NEEDED || st->pulls[idx].state == PULL_INFLIGHT)) {
+                long left = deadline_ms - stream_mono_ms();
+
+                if (left <= 0) {
+                    err = 1;
+                    break;
+                }
+                clock_gettime(CLOCK_REALTIME, &dl);
+                if (left > 1000) left = 1000;
+                dl.tv_sec += left / 1000;
+                dl.tv_nsec += (left % 1000) * 1000000L;
+                if (dl.tv_nsec >= 1000000000L) {
+                    dl.tv_sec++;
+                    dl.tv_nsec -= 1000000000L;
+                }
+                (void)pthread_cond_timedwait(&st->pull_cond, &st->pull_lock, &dl);
             }
         }
         if (!err && st->pulls[idx].state == PULL_READY && st->pulls[idx].data && st->pulls[idx].len == ask) {
@@ -889,6 +914,8 @@ int pkg_stream_pull_need(struct pkg_stream *st, uint64_t *req_id, uint64_t *offs
     }
     pthread_mutex_lock(&st->pull_lock);
     for (;;) {
+        long now = stream_mono_ms();
+
         if (__atomic_load_n(&st->stop, __ATOMIC_RELAXED)) {
             pthread_mutex_unlock(&st->pull_lock);
             return -1;
@@ -899,8 +926,19 @@ int pkg_stream_pull_need(struct pkg_stream *st, uint64_t *req_id, uint64_t *offs
                 break;
             }
         }
+        if (found < 0) {
+            /* Reclaim an in-flight pull whose browser tab vanished (e.g. refresh or drop). */
+            for (i = 0; i < STREAM_PULL_SLOTS; i++) {
+                if (st->pulls[i].state == PULL_INFLIGHT && now - st->pulls[i].inflight_since >= STREAM_PULL_INFLIGHT_MS) {
+                    st->pulls[i].id = __atomic_fetch_add(&g_next_pull_id, 1, __ATOMIC_RELAXED);
+                    found = i;
+                    break;
+                }
+            }
+        }
         if (found >= 0) {
             st->pulls[found].state = PULL_INFLIGHT;
+            st->pulls[found].inflight_since = now;
             *req_id = st->pulls[found].id;
             *offset = st->pulls[found].offset;
             *len = st->pulls[found].len;
@@ -912,6 +950,24 @@ int pkg_stream_pull_need(struct pkg_stream *st, uint64_t *req_id, uint64_t *offs
             return 0;
         }
     }
+}
+
+void pkg_stream_pull_requeue(struct pkg_stream *st)
+{
+    int i, changed = 0;
+
+    if (!st) return;
+    pthread_mutex_lock(&st->pull_lock);
+    for (i = 0; i < STREAM_PULL_SLOTS; i++) {
+        if (st->pulls[i].state == PULL_INFLIGHT) {
+            st->pulls[i].state = PULL_NEEDED;
+            st->pulls[i].id = __atomic_fetch_add(&g_next_pull_id, 1, __ATOMIC_RELAXED);
+            st->pulls[i].inflight_since = 0;
+            changed = 1;
+        }
+    }
+    if (changed) pthread_cond_broadcast(&st->pull_cond);
+    pthread_mutex_unlock(&st->pull_lock);
 }
 
 int pkg_stream_pull_give(struct pkg_stream *st, uint64_t req_id, uint8_t *data, size_t len)
@@ -962,8 +1018,10 @@ int pkg_stream_active_clients(const struct pkg_stream *st)
 
 int pkg_stream_last_http_error(const struct pkg_stream *st)
 {
-    int value = __atomic_load_n(&st->last_smb_error, __ATOMIC_RELAXED);
+    int value;
 
+    if (!st) return 0;
+    value = __atomic_load_n(&st->last_smb_error, __ATOMIC_RELAXED);
     return value <= -1001 && value >= -1004 ? value + 1000 : 0;
 }
 

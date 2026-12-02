@@ -169,6 +169,7 @@ static int set_config(struct adapter *a, int index)
     long start = now_ms();
     int value = index;
 
+    if (a->fd < 0) return -1;
     if (ioctl(a->fd, USB_SET_CONFIG, &value) != 0) {
         say("USB_SET_CONFIG: errno %d", errno);
         return -1;
@@ -237,8 +238,8 @@ int adapter_read_config(struct adapter *a, int index, uint8_t *data, size_t capa
 int adapter_select_config(struct adapter *a, int index)
 {
     if (a->active_index == index) return 0;
-    a->active_index = index;
     if (set_config(a, index) != 0) return -1;
+    a->active_index = index;
     usleep(DRIVER_PROBE_MS * 1000);     /* the kernel probes drivers after the change */
     return 0;
 }
@@ -285,6 +286,7 @@ int adapter_main(void (*run)(struct adapter *adapter))
 {
     static struct adapter a;
 
+    memset(&a, 0, sizeof a);
     a.fd = -1;
     a.original_index = UNCONFIGURED;
     a.ecm_index = -1;

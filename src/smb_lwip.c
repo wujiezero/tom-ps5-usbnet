@@ -6,6 +6,7 @@
 
 #include "smb_net.h"
 
+#include "lwip/api.h"
 #include "lwip/sockets.h"
 #include "lwip/tcp.h"
 
@@ -81,4 +82,14 @@ int smb_lwip_poll(int fd, int want, int timeout_ms)
     if (p.revents & POLLOUT) got |= SMB_LWIP_OUT;
     if (p.revents & (POLLERR | POLLNVAL)) got |= SMB_LWIP_ERR;
     return got ? got : SMB_LWIP_ERR;
+}
+
+int smb_lwip_resolve(const char *host, uint32_t *addr_be)
+{
+    ip_addr_t ip;
+
+    if (!host || !addr_be) return -1;
+    if (netconn_gethostbyname(host, &ip) != ERR_OK) return -1;
+    *addr_be = ip4_addr_get_u32(ip_2_ip4(&ip));
+    return 0;
 }

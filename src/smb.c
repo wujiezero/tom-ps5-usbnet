@@ -399,12 +399,18 @@ static int read_body(const struct http_request *r, struct http_stream *stream, c
     return 0;
 }
 
-/* 0, -1 if it is absent (or too long or holds a NUL), -2 if it holds a control byte. */
+/* 0 if found and plain, -1 if absent, -2 if malformed/too long or holds a control byte. */
 static int field(const char *body, const char *key, char *out, size_t capacity)
 {
-    if (http_query_text(body, key, out, capacity) != 0) {
+    int rc = http_form_text(body, key, out, capacity);
+
+    if (rc > 0) {
         out[0] = 0;
         return -1;
+    }
+    if (rc < 0) {
+        out[0] = 0;
+        return -2;
     }
     return plain(out) ? 0 : -2;
 }
@@ -412,8 +418,9 @@ static int field(const char *body, const char *key, char *out, size_t capacity)
 static int save(const struct http_request *r, struct http_stream *stream)
 {
     char *body = malloc(BODY_BYTES), port[8] = "", id[16] = "";
-    struct saved entry, *slot = NULL;
-    int has_password, i, result;
+    struct saved entry, prev, *slot = NULL;
+    int pw_rc, has_password, i, result;
+    unsigned prev_next;
     char json[48];
 
     if (!body) return error(stream, 503, "no_memory");
@@ -423,8 +430,9 @@ static int save(const struct http_request *r, struct http_stream *stream)
         return error(stream, 400, "bad_request");
     }
     /* An absent field is empty; a password left out of an edit keeps the saved one. */
-    has_password = field(body, "password", entry.server.password, sizeof entry.server.password) != -1;
-    if (field(body, "host", entry.server.host, sizeof entry.server.host) != 0 || !good_host(entry.server.host) ||
+    pw_rc = field(body, "password", entry.server.password, sizeof entry.server.password);
+    has_password = pw_rc == 0;
+    if (pw_rc == -2 || field(body, "host", entry.server.host, sizeof entry.server.host) != 0 || !good_host(entry.server.host) ||
         field(body, "name", entry.name, sizeof entry.name) == -2 || field(body, "user", entry.server.user, sizeof entry.server.user) == -2 ||
         field(body, "domain", entry.server.domain, sizeof entry.server.domain) == -2 || !plain(entry.server.password)) {
         wipe(body, BODY_BYTES);
@@ -432,16 +440,20 @@ static int save(const struct http_request *r, struct http_stream *stream)
         wipe(&entry, sizeof entry);
         return error(stream, 400, "bad_request");
     }
-    if (http_query_text(body, "port", port, sizeof port) == 0 && port[0]) {
-        unsigned long value = strtoul(port, NULL, 10);
+    if (http_form_text(body, "port", port, sizeof port) == 0 && port[0]) {
+        char *end = NULL;
+        unsigned long value = strtoul(port, &end, 10);
 
-        if (!value || value > 65535) entry.server.host[0] = 0;
+        if (!end || *end != 0 || !value || value > 65535) entry.server.host[0] = 0;
         entry.server.port = value == 445 ? 0 : (unsigned)value;
     }
-    (void)http_query_text(body, "id", id, sizeof id);
+    (void)http_form_text(body, "id", id, sizeof id);
     wipe(body, BODY_BYTES);
     free(body);
-    if (!entry.server.host[0]) return error(stream, 400, "bad_request");
+    if (!entry.server.host[0]) {
+        wipe(&entry, sizeof entry);
+        return error(stream, 400, "bad_request");
+    }
     /* A password is kept only sealed. */
     if (has_password && entry.server.password[0] && !secret_ready()) {
         wipe(&entry, sizeof entry);
@@ -450,6 +462,7 @@ static int save(const struct http_request *r, struct http_stream *stream)
     if (!entry.name[0]) snprintf(entry.name, sizeof entry.name, "%s", entry.server.host);
     pthread_mutex_lock(&g_lock);
     load();
+    prev_next = g_next_id;
     if (id[0]) {
         slot = find((unsigned)strtoul(id, NULL, 10));
         if (!slot) {
@@ -473,17 +486,24 @@ static int save(const struct http_request *r, struct http_stream *stream)
         }
         entry.id = g_next_id++;
     }
+    prev = *slot;
     *slot = entry;
     wipe(&entry, sizeof entry);
     result = store();
-    snprintf(json, sizeof json, "{\"id\":%u}", slot->id);
+    if (result) {
+        *slot = prev;
+        g_next_id = prev_next;
+    } else {
+        snprintf(json, sizeof json, "{\"id\":%u}", slot->id);
+    }
+    wipe(&prev, sizeof prev);
     pthread_mutex_unlock(&g_lock);
     return result ? error(stream, 409, "not_saved") : http_respond(stream, 200, "application/json", json);
 }
 
 static int forget(const struct http_request *r, struct http_stream *stream)
 {
-    struct saved *s;
+    struct saved *s, prev;
     int result;
 
     pthread_mutex_lock(&g_lock);
@@ -493,8 +513,11 @@ static int forget(const struct http_request *r, struct http_stream *stream)
         pthread_mutex_unlock(&g_lock);
         return error(stream, 404, "not_found");
     }
+    prev = *s;
     wipe(s, sizeof *s);
     result = store();
+    if (result) *s = prev;
+    wipe(&prev, sizeof prev);
     pthread_mutex_unlock(&g_lock);
     return result ? error(stream, 409, "not_saved") : http_respond(stream, 200, "application/json", "{}");
 }
@@ -813,8 +836,15 @@ static void *copy_thread(void *argument)
         j->buffer[0] = malloc(j->chunk);
         j->buffer[1] = malloc(j->chunk);
         if (!j->buffer[0] || !j->buffer[1]) j->local = ENOMEM;
-        else if (pthread_create(&writer, NULL, write_loop, &j->writer) != 0) j->local = ENOMEM;
-        else writing = 1;
+        else {
+            pthread_attr_t attr;
+
+            pthread_attr_init(&attr);
+            pthread_attr_setstacksize(&attr, 256 * 1024);
+            if (pthread_create(&writer, &attr, write_loop, &j->writer) != 0) j->local = ENOMEM;
+            else writing = 1;
+            pthread_attr_destroy(&attr);
+        }
     }
     if (writing) {
         copy_tree(j, j->path, j->to, &root, 0);
