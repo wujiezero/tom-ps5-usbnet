@@ -1,0 +1,4 @@
+how=one
+all=1
+name=A Somewhat Longer Example Name
+

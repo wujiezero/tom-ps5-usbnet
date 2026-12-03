@@ -1,0 +1,11 @@
+platform=Ps5
+content_id=UP0000-PPSA01234_00-TESTGAME00000000
+name=Rise of the Example-example.invalid-abc
+default_language=en-US
+other_names=0
+refusal=
+room.default_name=39
+room.all_languages=39
+room.shared=39
+room.language=en-US|39|127
+entry=en-US|Rise of the Example-example.invalid-abc

@@ -1,0 +1,9 @@
+previous=Rise of the Example-example.invalid-abc
+name=Every Language
+changed=4
+write_bytes=2376
+len=603170
+entry=en-US|Every Language
+entry=fr-FR|Every Language
+entry=ja-JP|Every Language
+entry=|Every Language

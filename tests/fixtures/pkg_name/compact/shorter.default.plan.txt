@@ -1,0 +1,6 @@
+previous=Rise of the Example-example.invalid-abc
+name=Renamed Example
+changed=1
+write_bytes=2109
+len=603130
+entry=en-US|Renamed Example

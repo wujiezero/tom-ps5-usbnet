@@ -19,7 +19,7 @@ SMB2_SRC := $(wildcard third_party/libsmb2/lib/*.c)
 SMB2_CRYPTO := aes aes_reference aes128ccm hmac usha sha1 sha224-256 sha384-512
 SMB2_CRYPTO_OBJ = $(patsubst %,$(BUILD)/obj/third_party/libsmb2/lib/%.o,$(SMB2_CRYPTO))
 SMB2_FLAGS := -DHAVE_CONFIG_H -Ithird_party/libsmb2 -Ithird_party/libsmb2/include -Ithird_party/libsmb2/include/smb2 -include include/smb_sock.h
-TESTS := $(BUILD)/test-rtl $(BUILD)/test-ncm $(BUILD)/test-files $(BUILD)/test-smb $(BUILD)/test-pkg $(BUILD)/test-crash $(BUILD)/test-forward $(BUILD)/test-mgmt $(BUILD)/test-mp1 $(BUILD)/test-app
+TESTS := $(BUILD)/test-rtl $(BUILD)/test-ncm $(BUILD)/test-files $(BUILD)/test-smb $(BUILD)/test-pkg $(BUILD)/test-pkg-name $(BUILD)/test-pkg-crypto $(BUILD)/test-crash $(BUILD)/test-forward $(BUILD)/test-mgmt $(BUILD)/test-mp1 $(BUILD)/test-app
 
 .PHONY: all test sanitize tsan ps5 prepare clean
 all: $(TESTS) $(BUILD)/page-server
@@ -30,6 +30,8 @@ test: all
 	$(BUILD)/test-files
 	$(BUILD)/test-smb
 	$(BUILD)/test-pkg
+	$(BUILD)/test-pkg-name
+	$(BUILD)/test-pkg-crypto
 	$(BUILD)/test-crash
 	$(BUILD)/test-forward
 	$(BUILD)/test-mgmt
@@ -47,7 +49,7 @@ src/app_assets.c: web/page.html assets/icon0.png scripts/embed_assets.py
 
 # The real sources against a simulated adapter, with the lwIP options of the console build.
 NET_SRC := src/net.c src/http_server.c src/app_assets.c src/files.c src/rtl.c src/ncm.c src/local_http.c src/smb.c src/smb_client.c src/smb_net.c \
-           src/smb_lwip.c src/secret.c src/forward.c src/forward_lwip.c src/pkg_stream.c src/pkg_install.c src/http_fetch.c src/sony.c src/mgmt.c src/apps.c src/hw.c src/mp1_clock.c src/rp_pin.c src/profile.c tests/sony_stub.c tests/pkg_appinst_stub.c port/sys_arch.c tests/tile_stub.c tests/peer.c tests/forward_services.c
+           src/smb_lwip.c src/secret.c src/forward.c src/forward_lwip.c src/pkg_stream.c src/pkg_install.c src/pkg_name.c src/pkg_crypto.c src/http_fetch.c src/sony.c src/mgmt.c src/apps.c src/hw.c src/mp1_clock.c src/rp_pin.c src/profile.c tests/sony_stub.c tests/pkg_appinst_stub.c port/sys_arch.c tests/tile_stub.c tests/peer.c tests/forward_services.c
 NET_OBJ := $(patsubst %.c,$(BUILD)/obj/%.o,$(NET_SRC)) $(patsubst %.c,$(BUILD)/obj/%.o,$(LWIP_SRC)) $(patsubst %.c,$(BUILD)/obj/%.o,$(SMB2_SRC))
 MOCKED := src/main.c src/adapter.c src/vendor.c src/vendor_regs.c tests/test_app.c
 MOCKED_OBJ := $(patsubst %.c,$(BUILD)/mock/%.o,$(MOCKED))
@@ -103,18 +105,28 @@ $(BUILD)/test-files: src/files.c src/http_server.c src/app_assets.c tests/test_f
 	$(CC) -Iinclude -D_DARWIN_C_SOURCE -DFILES_TESTING $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror -pthread src/files.c src/http_server.c src/app_assets.c tests/test_files.c -o $@
 
 # The NAS routes and the copy/install jobs, against a share that is a local folder (tests/smb_fake.c).
-SMB_TEST := src/smb.c src/pkg_install.c src/pkg_stream.c src/http_fetch.c src/files.c src/http_server.c src/app_assets.c tests/test_smb.c tests/smb_fake.c tests/pkg_appinst_stub.c
+SMB_TEST := src/smb.c src/pkg_install.c src/pkg_stream.c src/pkg_name.c src/pkg_crypto.c src/http_fetch.c src/files.c src/http_server.c src/app_assets.c tests/test_smb.c tests/smb_fake.c tests/pkg_appinst_stub.c
 $(BUILD)/test-smb: $(SMB_TEST) include/smb.h include/smb_client.h include/pkg_install.h include/pkg_stream.h include/pkg_appinst.h include/files.h include/http_server.h $(BUILD)/obj/src/secret.o $(SMB2_CRYPTO_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) -Iinclude -D_DARWIN_C_SOURCE -DFILES_TESTING -DMGMT_TESTING $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror -pthread $(SMB_TEST) $(BUILD)/obj/src/secret.o $(SMB2_CRYPTO_OBJ) -o $@
 
-PKG_TEST := src/pkg_stream.c src/pkg_install.c src/http_fetch.c src/files.c src/http_server.c src/app_assets.c tests/test_pkg.c tests/smb_fake.c tests/pkg_appinst_stub.c
+PKG_TEST := src/pkg_stream.c src/pkg_install.c src/pkg_name.c src/pkg_crypto.c src/http_fetch.c src/files.c src/http_server.c src/app_assets.c tests/test_pkg.c tests/smb_fake.c tests/pkg_appinst_stub.c
 $(BUILD)/test-pkg: $(PKG_TEST) include/pkg_stream.h include/pkg_install.h include/pkg_appinst.h include/smb_client.h include/files.h include/http_server.h
 	@mkdir -p $(dir $@)
 	$(CC) -Iinclude -D_DARWIN_C_SOURCE -DFILES_TESTING -DMGMT_TESTING $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror -pthread $(PKG_TEST) -o $@
 
+# The name a package gives its game, against packages the reference implementation built. Its
+# own binary: it reads only files, so it needs neither the adapter nor lwIP.
+$(BUILD)/test-pkg-name: src/pkg_name.c src/pkg_crypto.c tests/test_pkg_name.c include/pkg_name.h include/pkg_crypto.h
+	@mkdir -p $(dir $@)
+	$(CC) -Iinclude $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L src/pkg_name.c src/pkg_crypto.c tests/test_pkg_name.c -o $@
 
-MGMT_TEST := src/mgmt.c src/apps.c src/hw.c src/mp1_clock.c src/rp_pin.c src/profile.c src/sony.c src/http_server.c src/app_assets.c src/files.c src/pkg_install.c src/pkg_stream.c src/http_fetch.c tests/sony_stub.c tests/pkg_appinst_stub.c tests/smb_fake.c tests/test_mgmt.c
+$(BUILD)/test-pkg-crypto: src/pkg_crypto.c tests/test_pkg_crypto.c include/pkg_crypto.h
+	@mkdir -p $(dir $@)
+	$(CC) -Iinclude $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L src/pkg_crypto.c tests/test_pkg_crypto.c -o $@
+
+
+MGMT_TEST := src/mgmt.c src/apps.c src/hw.c src/mp1_clock.c src/rp_pin.c src/profile.c src/sony.c src/http_server.c src/app_assets.c src/files.c src/pkg_install.c src/pkg_stream.c src/pkg_name.c src/pkg_crypto.c src/http_fetch.c tests/sony_stub.c tests/pkg_appinst_stub.c tests/smb_fake.c tests/test_mgmt.c
 $(BUILD)/test-mgmt: $(MGMT_TEST) include/mgmt.h include/apps.h include/hw.h include/rp_pin.h include/profile.h include/sony.h include/http_fetch.h include/files.h include/pkg_install.h include/pkg_stream.h include/http_server.h
 	@mkdir -p $(dir $@)
 	$(CC) -Iinclude -D_DARWIN_C_SOURCE -DFILES_TESTING -DMGMT_TESTING $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror -pthread $(MGMT_TEST) -o $@
@@ -137,7 +149,7 @@ $(BUILD)/test-app: $(MOCKED_OBJ) $(NET_OBJ)
 	$(CC) $(CFLAGS) -pthread $^ -o $@
 
 # For walking the page in a real browser.
-PAGE_SERVER := tests/page_server.c src/files.c src/http_server.c src/app_assets.c src/smb.c src/pkg_install.c src/pkg_stream.c src/http_fetch.c tests/pkg_appinst_stub.c tests/smb_fake.c src/forward.c tests/forward_fake.c
+PAGE_SERVER := tests/page_server.c src/files.c src/http_server.c src/app_assets.c src/smb.c src/pkg_install.c src/pkg_stream.c src/pkg_name.c src/pkg_crypto.c src/http_fetch.c tests/pkg_appinst_stub.c tests/smb_fake.c src/forward.c tests/forward_fake.c
 $(BUILD)/page-server: $(PAGE_SERVER) include/files.h include/http_server.h include/smb.h include/smb_client.h include/pkg_install.h include/pkg_stream.h include/pkg_appinst.h include/forward.h $(BUILD)/obj/src/secret.o $(SMB2_CRYPTO_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) -Iinclude -D_DARWIN_C_SOURCE -DFILES_TESTING -DMGMT_TESTING $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror -pthread $(PAGE_SERVER) $(BUILD)/obj/src/secret.o $(SMB2_CRYPTO_OBJ) -o $@

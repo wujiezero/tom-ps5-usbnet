@@ -161,6 +161,11 @@ input[type=checkbox]{width:15px;height:15px;margin:0;accent-color:var(--accent);
 .modal .body{padding:8px 18px 12px;overflow-y:auto;color:var(--mut)}
 .modal .body input[type=text],.modal .body input[type=password]{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--raised);color:var(--fg)}
 .modal .foot{display:flex;justify-content:flex-end;gap:8px;padding:10px 18px 16px;flex-wrap:wrap}
+.pkgname{display:flex;flex-direction:column;gap:8px}
+.pkgname-row{display:flex;align-items:center;gap:8px}
+.pkgname-row .pkgname-key{min-width:74px;color:var(--mut)}
+.pkgname-row input[type=text]{flex:1;padding:6px 8px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--raised);color:var(--fg)}
+.pkgname-room{margin-top:2px}
 .names{margin:8px 0 0;padding:8px 10px;background:var(--raised);border-radius:var(--r-sm);max-height:150px;overflow:auto;color:var(--fg);font-size:13px;word-break:break-all}
 .names div{padding:1px 0}
 .resume-btn{padding:2px 8px;font-size:12px;border-radius:var(--r-sm);background:var(--accent-soft);color:var(--accent);font-weight:600;white-space:nowrap}
@@ -500,7 +505,7 @@ nav{width:100%}
 const $=id=>document.getElementById(id);
 const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const icon=(name,cls)=>{const s=document.createElementNS('http://www.w3.org/2000/svg','svg');s.setAttribute('class','i'+(cls?' '+cls:''));const u=document.createElementNS('http://www.w3.org/2000/svg','use');u.setAttribute('href','#'+name);s.appendChild(u);return s};
-const ERRORS={not_found:'找不到这个文件或文件夹',exists:'同名项目已经存在',not_empty:'文件夹不是空的',no_space:'目标硬盘空间不够',denied:'主机拒绝了这个操作',read_only:'这个位置是只读的',other_volume:'不能跨硬盘改名',name_too_long:'名字太长',is_folder:'这是文件夹',not_folder:'这不是文件夹',busy:'正在被占用',failed:'操作失败',bad_path:'这个路径不允许操作',into_itself:'不能放进它自己里面',job_running:'已有一个复制或移动在进行',no_memory:'主机内存不足',no_thread:'主机无法启动任务',source_kept:'已复制到新位置，但删除原文件失败',length_required:'缺少长度',bad_range:'范围无效',unreachable:'连不上这台 NAS',auth:'用户名或密码不对',no_share:'NAS 上没有这个共享',timeout:'NAS 没有响应',dropped:'和 NAS 的连接断了',too_many:'最多保存 16 台 NAS',no_key:'这台主机无法加密保存密码，请用来宾登录',not_saved:'无法保存到主机',bad_request:'填写的内容有误',nas_denied:'NAS 拒绝了访问',not_pkg:'只能安装 .pkg 或 .fpkg 文件',bad_pkg:'这不是有效的 PKG 安装包',no_install_api:'当前系统环境不支持直接安装',install_refused:'主机拒绝了安装请求',install_failed:'安装包安装失败',no_rights:'插件缺少系统安装权限',source_changed:'源文件在安装过程中发生了变化',source_unreachable:'连不上安装包源服务器',source_failed:'读取安装包源失败',bad_url:'URL 地址格式无效',uninstall_refused:'主机拒绝了卸载请求',unbind:'解除挂载失败',nmount:'挂载目录失败',mounted:'目标路径已被其他卷挂载',files:'写入图标文件失败',bind_hides_eboot:'挂载后找不到启动文件',mkdir_app:'创建应用目录失败',mkdir_target:'创建挂载目录失败',mount_state:'检查挂载状态失败'};
+const ERRORS={not_found:'找不到这个文件或文件夹',exists:'同名项目已经存在',not_empty:'文件夹不是空的',no_space:'目标硬盘空间不够',denied:'主机拒绝了这个操作',read_only:'这个位置是只读的',other_volume:'不能跨硬盘改名',name_too_long:'名字太长',is_folder:'这是文件夹',not_folder:'这不是文件夹',busy:'正在被占用',failed:'操作失败',bad_path:'这个路径不允许操作',into_itself:'不能放进它自己里面',job_running:'已有一个复制或移动在进行',no_memory:'主机内存不足',no_thread:'主机无法启动任务',source_kept:'已复制到新位置，但删除原文件失败',length_required:'缺少长度',bad_range:'范围无效',unreachable:'连不上这台 NAS',auth:'用户名或密码不对',no_share:'NAS 上没有这个共享',timeout:'NAS 没有响应',dropped:'和 NAS 的连接断了',too_many:'最多保存 16 台 NAS',no_key:'这台主机无法加密保存密码，请用来宾登录',not_saved:'无法保存到主机',bad_request:'填写的内容有误',nas_denied:'NAS 拒绝了访问',not_pkg:'只能安装 .pkg 或 .fpkg 文件',bad_pkg:'这不是有效的 PKG 安装包',no_install_api:'当前系统环境不支持直接安装',install_refused:'主机拒绝了安装请求',install_failed:'安装包安装失败',no_rights:'插件缺少系统安装权限',source_changed:'源文件在安装过程中发生了变化',source_unreachable:'连不上安装包源服务器',source_failed:'读取安装包源失败',bad_url:'URL 地址格式无效',uninstall_refused:'主机拒绝了卸载请求',unbind:'解除挂载失败',nmount:'挂载目录失败',mounted:'目标路径已被其他卷挂载',files:'写入图标文件失败',bind_hides_eboot:'挂载后找不到启动文件',mkdir_app:'创建应用目录失败',mkdir_target:'创建挂载目录失败',mount_state:'检查挂载状态失败',rename_retail:'这是官方签名的安装包，名称由发行商签名，不能修改',rename_patch:'这是增量更新包，名称来自它更新的游戏，不能修改',rename_no_name:'安装包里没有名称',rename_unsupported:'这个安装包的格式暂不支持改名',rename_damaged:'安装包的校验值对不上，不能安全改名',rename_empty:'名称不能为空',rename_control:'名称里不能有换行或控制字符',rename_too_long:'名称太长（最多 127 字节）',rename_no_room:'名称超出安装包里的空间',rename_language:'这个安装包里没有该语言的名称',rename_io:'读取安装包失败',rename_failed:'改名失败'};
 const say_error=code=>ERRORS[code]||code||'操作失败';
 const S={volumes:[],path:'',entries:[],selected:new Set(),anchor:null,sort:{key:'name',dir:1},filter:'',busy:false};
 const fmtSize=n=>{if(n<1024)return n+' B';const u=['KB','MB','GB','TB'];let i=-1;do{n/=1024;i++}while(n>=1024&&i<3);return n.toFixed(n<10?2:n<100?1:0)+' '+u[i]};
@@ -522,6 +527,61 @@ function modal(title,build,buttons,wide){if(closeModal)closeModal();return new P
 const CANCEL={text:'取消',value:null};
 function promptName(title,value,label){return modal(title,body=>{const i=el('input');i.type='text';i.value=value;i.spellcheck=false;i.setAttribute('aria-label',title);body.append(i);i.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('m-foot').querySelector('.primary').click()}});return{value:()=>i.value.trim()}},[CANCEL,{text:label,cls:'primary'}])}
 const validName=n=>n&&n!=='.'&&n!=='..'&&!/[\/\\\x00-\x1f\x7f]/.test(n);
+
+/* The name the game installs under. The bytes are changed as they are streamed, so the
+ * source package is never written; pkg_name.h does the same-length edit and the digests. */
+const storedLen=s=>{let n=0;for(const ch of s){const c=ch.codePointAt(0);n+=c<0x80?1:c<0x800?2:c<0x10000?3:4;if(ch==='"'||ch==='\\')n++}return n};
+function pkgNameForm(body,probe){
+  const box=el('div','pkgname');body.append(box);
+  if(!probe||probe.error){box.append(el('div','mut','读取安装包里的名称失败：'+(probe&&probe.detail||say_error(probe&&probe.error))+'。将按原名安装。'));return{}}
+  if(!probe.renamable){box.append(el('div','mut','这个安装包不能改名：'+say_error('rename_'+probe.refusal)));if(probe.reason)box.append(el('div','mut',probe.reason));return{}}
+  const room=probe.room||{},rows=(probe.entries||[]).map(e=>{const row=el('label','pkgname-row');row.append(el('span','pkgname-key',e.key||'默认'));const input=el('input');input.type='text';input.value=e.name;input.spellcheck=false;row.append(input);return{key:e.key,current:e.name,input,row}});
+  rows.forEach(r=>box.append(r.row));
+  const allBox=el('input');allBox.type='checkbox';
+  if(rows.length>1){const row=el('label','pkgname-row');row.append(allBox,el('span','','所有语言用同一个名称'));box.append(row)}
+  const counter=el('div','pkgname-room mut');box.append(counter);
+  const defaultRow=()=>rows.find(r=>r.key===probe.default_language)||rows[0];
+  const update=()=>{
+    const all=allBox.checked&&rows.length>1;let ok=true,reason='';
+    if(all){
+      const name=defaultRow().input.value.trim(),n=storedLen(name);
+      rows.forEach(r=>{r.input.disabled=r!==defaultRow();if(r!==defaultRow())r.input.value=name});
+      if(!name){ok=false;reason='名称不能为空'}
+      else if(n>probe.max_bytes){ok=false;reason='名称太长（最多 '+probe.max_bytes+' 字节）'}
+      else if(n>room.all_languages){ok=false;reason='名称超出安装包里的空间（最多 '+room.all_languages+' 字节）'}
+      counter.textContent=ok?'所有语言都用这个名字，还可再长 '+(room.all_languages-n)+' 字节':reason;
+    }else{
+      rows.forEach(r=>{r.input.disabled=false});
+      let used=0,changed=false;
+      for(const r of rows){
+        const name=r.input.value.trim(),n=storedLen(name);
+        if(name!==r.current)changed=true;
+        used+=n;
+        const share=(room.languages||[]).find(l=>l.key===r.key);
+        if(ok&&share&&n>share.max){ok=false;reason=(r.key||'默认')+' 的名称太长（最多 '+share.max+' 字节）'}
+      }
+      if(ok&&changed&&used>room.shared){ok=false;reason='所有名称加起来超出安装包里的空间（共 '+room.shared+' 字节）'}
+      const left=room.shared-used;
+      counter.textContent=ok?(changed?(left>=0?'还可再长 '+left+' 字节':'超出 '+(-left)+' 字节'):'名称没有改动'):reason;
+    }
+    return{ok,reason,all};
+  };
+  rows.forEach(r=>r.input.addEventListener('input',update));
+  allBox.addEventListener('change',update);
+  update();
+  return{value:()=>{
+    const state=update();
+    if(!state.ok){toast(state.reason,true);return null}
+    const changed=rows.filter(r=>r.input.value.trim()!==r.current);
+    if(!changed.length)return{none:true};
+    if(state.all)return{title:defaultRow().input.value.trim(),all:true};
+    return{names:changed.map(r=>r.key+'\t'+r.input.value.trim()).join('\n')};
+  }};
+}
+async function pkgNameDialog(title,probe){const r=await modal(title,body=>pkgNameForm(body,probe),[CANCEL,{text:'开始安装',cls:'primary'}],true);return r===null?{ok:false}:{ok:true,rn:r===true?null:r}}
+function nameQuery(rn){if(!rn||rn.none||rn.error)return'';if(rn.all)return'&title='+q(rn.title)+'&all=1';if(rn.names)return'&names='+q(rn.names);if(rn.title)return'&title='+q(rn.title);return''}
+async function probeNasName(id,share,path){try{return await api('/smb/name?id='+q(id)+'&share='+q(share)+'&path='+q(path),false,60000)}catch(e){return{error:e.code||'failed',detail:e.message}}}
+async function probeBrowserName(file){const mtime=Math.floor((file.lastModified||0)/1000);let j;try{const r=await fetch('/pkg/browser/name?size='+file.size+'&mtime='+mtime,{method:'POST',cache:'no-store'});j=await r.json().catch(()=>({error:'failed'}));if(!r.ok)return{error:j.error||'failed'}}catch(e){return{error:'failed'}}const loops=streamBrowserLoops(file);try{for(let i=0;i<600;i++){await new Promise(res=>setTimeout(res,150));const s=await (await fetch('/pkg/browser/name',{cache:'no-store'})).json().catch(()=>({error:'failed'}));if(!s.probing)return s}return{error:'timeout'}}finally{loops.stop();await loops.done.catch(()=>{})}}
 function names(body,list){const box=el('div','names');list.slice(0,40).forEach(n=>box.append(el('div','',n)));if(list.length>40)box.append(el('div','mut','还有 '+(list.length-40)+' 项'));body.append(box)}
 function pickFolder(title,label,start){return modal(title,body=>{let at=start;const where=el('div','mono'),box=el('div','picker');body.append(where,box);const show=async()=>{where.textContent=at||'选择一个位置';box.textContent='';try{if(!at){S.volumes.forEach(v=>{const b=el('button');b.append(icon('drive'),document.createTextNode(volName(v)));b.onclick=()=>{at=v.path;show()};box.append(b)});return}if(!S.volumes.some(v=>v.path===at)){const b=el('button');b.append(icon('up'),document.createTextNode('上一级'));b.onclick=()=>{at=parent(at);show()};box.append(b)}else{const b=el('button');b.append(icon('drive'),document.createTextNode('所有存储位置'));b.onclick=()=>{at='';show()};box.append(b)}const j=await api('/fs/list?path='+q(at));j.entries.filter(e=>e.kind==='folder').sort((a,b)=>a.name.localeCompare(b.name,'zh')).forEach(e=>{const b=el('button');b.append(icon('folder','folder'),document.createTextNode(e.name));b.onclick=()=>{at=join(at,e.name);show()};box.append(b)})}catch(e){box.append(el('div','empty',e.message))}};show();return{value:()=>at}},[CANCEL,{text:label,cls:'primary'}],true)}
 
@@ -737,12 +797,12 @@ async function nasSave(v){const o=await nasForm(v);if(!o)return;if(!/^[A-Za-z0-9
 async function nasForget(){const v=nasServer();if(!v)return;const ok=await modal('删除 '+v.name+'？',body=>body.append(el('div','','只删除保存的地址和账号，NAS 上的文件不受影响。')),[CANCEL,{text:'删除',cls:'primary',value:true}]);if(!ok)return;try{await api('/smb/forget?id='+v.id,true);N.id=0;N.share='';N.path='';await nasLoad()}catch(e){fail(e)}}
 async function nasCopy(){const list=N.entries.filter(e=>N.selected.has(e.name));if(!list.length)return;if(!S.volumes.length)await loadVolumes().catch(()=>{});const dest=await pickFolder('复制 '+list.length+' 项到主机','复制到这里',S.path);if(!dest)return;const id=N.id,share=N.share;list.forEach(e=>{const path=nasJoin(N.path,e.name),to=join(dest,e.name);addTask('smb',VERB.smb+e.name,e.dir?0:e.size,t=>runSmb(t,id,share,path,to))})}
 async function readSlice(file,off,len){return new Uint8Array(await file.slice(off,off+len).arrayBuffer())}
-async function nasInstall(){const list=N.entries.filter(e=>N.selected.has(e.name));if(!list.length||list.some(e=>e.dir||!isPkg(e.name)))return;const ok=await modal('流式安装 '+list.length+' 个 PKG？',body=>{body.append(el('div','','直接从 NAS 经由本机回环流式喂给 PS5 系统安装器，不占用主机额外临时空间，支持依次安装多个。安装完成前请勿退出插件或断开 NAS。'));names(body,list.map(e=>e.name+'（'+fmtSize(e.size)+'）'))},[CANCEL,{text:'开始安装',cls:'primary',value:true}]);if(!ok)return;const id=N.id,share=N.share;list.forEach(e=>{const path=nasJoin(N.path,e.name);addTask('pkg',VERB.pkg+e.name,e.size,t=>runPkg(t,id,share,path))})}
+async function nasInstall(){const list=N.entries.filter(e=>N.selected.has(e.name));if(!list.length||list.some(e=>e.dir||!isPkg(e.name)))return;const id=N.id,share=N.share;let rn=null;if(list.length===1){const path=nasJoin(N.path,list[0].name);const probe=await probeNasName(id,share,path);const dlg=await pkgNameDialog('流式安装 '+list[0].name,probe);if(!dlg.ok)return;rn=dlg.rn}else{const ok=await modal('流式安装 '+list.length+' 个 PKG？',body=>{body.append(el('div','','直接从 NAS 经由本机回环流式喂给 PS5 系统安装器，不占用主机额外临时空间，支持依次安装多个。安装后按原名显示；想改名称请一次选一个。安装完成前请勿退出插件或断开 NAS。'));names(body,list.map(e=>e.name+'（'+fmtSize(e.size)+'）'))},[CANCEL,{text:'开始安装',cls:'primary',value:true}]);if(!ok)return}list.forEach(e=>{const path=nasJoin(N.path,e.name);addTask('pkg',VERB.pkg+e.name,e.size,t=>runPkg(t,id,share,path,rn))})}
 async function runSmb(t,id,share,path,to){await api('/smb/copy?id='+id+'&share='+q(share)+'&path='+q(path)+'&to='+q(to)+'&client='+CLIENT,true);return watchJob(t)}
-async function runPkg(t,id,share,path){await api('/smb/install?id='+id+'&share='+q(share)+'&path='+q(path)+'&client='+CLIENT,true);return watchJob(t)}
-async function pickBrowserPkg(input){const files=Array.from(input.files||[]);input.value='';if(!files.length)return;if(files.some(f=>!isPkg(f.name)))return toast('请选择 .pkg 或 .fpkg 文件',true);const items=[];for(const f of files){if(f.size<512)return toast(f.name+'：'+say_error('bad_pkg'),true);const hdr=await readSlice(f,0,128);if(hdr.length<128||hdr[0]!==0x7f||!((hdr[1]===0x43&&hdr[2]===0x4e&&hdr[3]===0x54)||(hdr[1]===0x46&&hdr[2]===0x49&&hdr[3]===0x48)||(hdr[1]===0x4c&&hdr[2]===0x49&&hdr[3]===0x48)))return toast(f.name+'：'+say_error('bad_pkg'),true);items.push({file:f,hdr})}const ok=await modal('流式安装 '+items.length+' 个本地 PKG？',body=>{body.append(el('div','','由浏览器按需向主机提供分片并直接交给 PS5 系统安装器，不在主机上保存临时安装包。安装完成前请保持本页面开启。'));names(body,items.map(x=>x.file.name+'（'+fmtSize(x.file.size)+'）'))},[CANCEL,{text:'开始安装',cls:'primary',value:true}]);if(!ok)return;items.forEach(x=>addTask('pkg',VERB.pkg+x.file.name,x.file.size,t=>runBrowserPkg(t,x.file,x.hdr)))}
+async function runPkg(t,id,share,path,rn){await api('/smb/install?id='+id+'&share='+q(share)+'&path='+q(path)+'&client='+CLIENT+nameQuery(rn),true);return watchJob(t)}
+async function pickBrowserPkg(input){const files=Array.from(input.files||[]);input.value='';if(!files.length)return;if(files.some(f=>!isPkg(f.name)))return toast('请选择 .pkg 或 .fpkg 文件',true);const items=[];for(const f of files){if(f.size<512)return toast(f.name+'：'+say_error('bad_pkg'),true);const hdr=await readSlice(f,0,128);if(hdr.length<128||hdr[0]!==0x7f||!((hdr[1]===0x43&&hdr[2]===0x4e&&hdr[3]===0x54)||(hdr[1]===0x46&&hdr[2]===0x49&&hdr[3]===0x48)||(hdr[1]===0x4c&&hdr[2]===0x49&&hdr[3]===0x48)))return toast(f.name+'：'+say_error('bad_pkg'),true);items.push({file:f,hdr})}let rn=null;if(items.length===1){const probe=await probeBrowserName(items[0].file);const dlg=await pkgNameDialog('流式安装 '+items[0].file.name,probe);if(!dlg.ok)return;rn=dlg.rn}else{const ok=await modal('流式安装 '+items.length+' 个本地 PKG？',body=>{body.append(el('div','','由浏览器按需向主机提供分片并直接交给 PS5 系统安装器，不在主机上保存临时安装包。安装后按原名显示；想改名称请一次选一个。安装完成前请保持本页面开启。'));names(body,items.map(x=>x.file.name+'（'+fmtSize(x.file.size)+'）'))},[CANCEL,{text:'开始安装',cls:'primary',value:true}]);if(!ok)return}items.forEach(x=>addTask('pkg',VERB.pkg+x.file.name,x.file.size,t=>runBrowserPkg(t,x.file,x.hdr,rn)))}
 function streamBrowserLoops(file){const ctrls=new Set();let stopped=false;const stepFetch=(url,init,ms)=>{const c=new AbortController();ctrls.add(c);const tm=setTimeout(()=>c.abort(),ms);const opt=Object.assign({},init,{cache:'no-store',signal:c.signal});return fetch(url,opt).finally(()=>{clearTimeout(tm);ctrls.delete(c)})};const pull=async()=>{while(!stopped){try{const nr=await stepFetch('/pkg/browser/need',{},15000);const nj=await nr.json().catch(()=>({}));if(nj.done)return;if(nj.idle)continue;if(nj.req){const slice=file.slice(nj.offset,nj.offset+nj.len);const cr=await stepFetch('/pkg/browser/chunk?req='+nj.req,{method:'POST',body:slice},60000);await cr.arrayBuffer().catch(()=>{});if(!cr.ok&&!stopped)await new Promise(res=>setTimeout(res,100))}}catch(e){if(stopped)return;await new Promise(res=>setTimeout(res,200))}}};const done=Promise.all([pull(),pull()]);return{stop:()=>{stopped=true;ctrls.forEach(c=>c.abort())},done}}
-async function runBrowserPkg(t,file,hdr){const mtime=Math.floor((file.lastModified||0)/1000);const r=await fetch('/pkg/browser/start?name='+q(file.name)+'&size='+file.size+'&mtime='+mtime+'&client='+CLIENT,{method:'POST',cache:'no-store',body:hdr});const j=await r.json().catch(()=>({error:'failed'}));if(!r.ok||j.error){const e=new Error(say_error(j.error));e.code=j.error;throw e}return attachBrowserPull(t,file)}
+async function runBrowserPkg(t,file,hdr,rn){const mtime=Math.floor((file.lastModified||0)/1000);const r=await fetch('/pkg/browser/start?name='+q(file.name)+'&size='+file.size+'&mtime='+mtime+'&client='+CLIENT+nameQuery(rn),{method:'POST',cache:'no-store',body:hdr});const j=await r.json().catch(()=>({error:'failed'}));if(!r.ok||j.error){const e=new Error(say_error(j.error));e.code=j.error;throw e}return attachBrowserPull(t,file)}
 async function attachBrowserPull(t,file,requeue){if(requeue)await api('/pkg/browser/resume',true,5000).catch(()=>{});const loops=streamBrowserLoops(file);try{await watchJob(t,()=>loops.stop())}finally{loops.stop();await loops.done.catch(()=>{})}}
 const B={active:false,name:'',size:0,done:0,target:null,probing:false};
 function triggerResume(t){B.target=t;$('pick-resume').click()}

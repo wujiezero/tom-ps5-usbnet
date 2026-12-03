@@ -128,7 +128,7 @@ static int info(void *context, char *out, size_t capacity)
         }
     }
     snprintf(out, capacity, "{\"name\":\"" APP_NAME "\",\"version\":\"" APP_VERSION "\",\"mode\":\"%s\",\"adapter\":\"%s\",\"ip\":\"%s\","
-        "\"port\":%d,\"link_mbps\":%u,\"max_mbps\":%u,\"api\":1,\"features\":[\"apps\",\"saves\",\"standby\",\"pkg_url\",\"hw\",\"rp_pin\",\"profile\",\"np_signin\"],\"usb_ip\":\"%s\",\"native_ip\":\"%s\",\"native_port\":%d}",
+        "\"port\":%d,\"link_mbps\":%u,\"max_mbps\":%u,\"api\":1,\"features\":[\"apps\",\"saves\",\"standby\",\"pkg_url\",\"pkg_name\",\"hw\",\"rp_pin\",\"profile\",\"np_signin\"],\"usb_ip\":\"%s\",\"native_ip\":\"%s\",\"native_port\":%d}",
         g.native ? "native" : usb ? "usb" : "fallback", chip_name(), usb ? usb_ip : native_ip, usb ? 80 : TILE_PORT,
         g.native || !link_up ? 0 : link_mbps, g.native ? 0 : vnd_regs_max_mbps(), g.native ? "" : usb_ip, native_ip, TILE_PORT);
     return 0;

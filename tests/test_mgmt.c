@@ -42,6 +42,7 @@ extern int sony_test_mount_nullfs(const char *, const char *);
 extern int sony_test_unmount(const char *);
 extern void sony_test_big_app(int, const char *);
 extern int pkg_stub_mode;
+extern uint32_t pkg_stub_hash;
 extern uint64_t pkg_stub_verified_bytes;
 extern int apps_remount_once(void);
 extern int hw_test_pid_list[64];
@@ -648,6 +649,85 @@ static void *upstream_main(void *arg)
     return NULL;
 }
 
+static uint8_t *read_all(const char *path, size_t *out_len);
+
+/* The package at `path`, served as it is: what the reference implementation renamed. */
+static void upstream_start_file(struct upstream *u, const char *path)
+{
+    struct sockaddr_in a;
+    socklen_t alen = sizeof a;
+
+    memset(u, 0, sizeof *u);
+    u->data = read_all(path, &u->size);
+    u->fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(u->fd >= 0);
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(u->fd, (struct sockaddr *)&a, sizeof a) == 0);
+    CHECK(listen(u->fd, 8) == 0);
+    CHECK(getsockname(u->fd, (struct sockaddr *)&a, &alen) == 0);
+    u->port = ntohs(a.sin_port);
+    CHECK(pthread_create(&u->thread, NULL, upstream_main, u) == 0);
+}
+
+static uint8_t *read_all(const char *path, size_t *out_len)
+{
+    FILE *f = fopen(path, "rb");
+    uint8_t *bytes;
+    long size;
+
+    CHECK(f != NULL);
+    CHECK(fseek(f, 0, SEEK_END) == 0);
+    size = ftell(f);
+    CHECK(size > 0 && fseek(f, 0, SEEK_SET) == 0);
+    bytes = malloc((size_t)size);
+    CHECK(bytes && fread(bytes, 1, (size_t)size, f) == (size_t)size);
+    fclose(f);
+    *out_len = (size_t)size;
+    return bytes;
+}
+
+/* The package the reference implementation's patch list produces, in memory. */
+static uint8_t *reference_renamed(size_t *out_len)
+{
+    size_t pkg_len = 0, patch_len = 0;
+    uint8_t *pkg = read_all("tests/fixtures/pkg_name/pretty/original.pkg", &pkg_len);
+    uint8_t *patches = read_all("tests/fixtures/pkg_name/pretty/shorter.default.patches", &patch_len), *at = patches;
+    uint32_t count, i;
+
+    CHECK(patch_len >= 4);
+    count = (uint32_t)at[0] | ((uint32_t)at[1] << 8) | ((uint32_t)at[2] << 16) | ((uint32_t)at[3] << 24);
+    at += 4;
+    for (i = 0; i < count; i++) {
+        uint64_t offset = 0;
+        uint32_t len = 0, k;
+
+        for (k = 0; k < 8; k++) offset |= (uint64_t)at[k] << (8 * k);
+        at += 8;
+        for (k = 0; k < 4; k++) len |= (uint32_t)at[k] << (8 * k);
+        at += 4;
+        CHECK(offset + len <= pkg_len && (size_t)(at - patches) + len <= patch_len);
+        memcpy(pkg + offset, at, len);
+        at += len;
+    }
+    free(patches);
+    *out_len = pkg_len;
+    return pkg;
+}
+
+static uint32_t fnv1a_bytes(const uint8_t *bytes, size_t len)
+{
+    uint32_t h = 2166136261u;
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        h ^= bytes[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
 static void upstream_start(struct upstream *u, size_t size)
 {
     struct sockaddr_in a;
@@ -719,6 +799,79 @@ static void install_and_wait(struct upstream *u, const char *form, char *job, si
             usleep(10000);
     }
     if (requests) *requests = __atomic_load_n(&u->requests, __ATOMIC_ACQUIRE) - before;
+}
+
+/* A URL install renamed before it starts: the probe, then the bytes the reference made. */
+static void test_pkg_name(void)
+{
+    struct upstream u;
+    char *body, form[1200], job[2048];
+    size_t want_len = 0;
+    uint8_t *want;
+    uint32_t want_hash;
+    int st;
+
+    upstream_start_file(&u, "tests/fixtures/pkg_name/pretty/original.pkg");
+    snprintf(form, sizeof form, "url=http%%3A%%2F%%2F127.0.0.1%%3A%u%%2Fgame.pkg", u.port);
+
+    st = request("GET", "/mgmt/pkg/name?url=http%3A%2F%2F127.0.0.1%3A1%2Fgame.pkg", NULL, &body);
+    CHECK(st == 200);
+    free(body);
+    {
+        char path[256];
+
+        snprintf(path, sizeof path, "/mgmt/pkg/name?url=http%%3A%%2F%%2F127.0.0.1%%3A%u%%2Fgame.pkg", u.port);
+        st = request("GET", path, NULL, &body);
+        CHECK(st == 200);
+        CHECK(strstr(body, "\"renamable\":true") != NULL);
+        CHECK(strstr(body, "\"name\":\"Rise of the Example-example.invalid-abc\"") != NULL);
+        CHECK(strstr(body, "\"default_name\":94") != NULL);
+        free(body);
+    }
+
+    /* The installer gets the reference's renamed bytes, not the file on the server. */
+    pkg_stub_mode = 0;
+    pkg_stub_hash = 0;
+    pkg_stub_verified_bytes = 0;
+    snprintf(job, sizeof job, "%s&title=Renamed%%20Example", form);
+    {
+        char *full = malloc(sizeof form + 64);
+
+        CHECK(full != NULL);
+        snprintf(full, sizeof form + 64, "%s&title=Renamed%%20Example", form);
+        install_and_wait(&u, full, job, sizeof job, NULL);
+        free(full);
+    }
+    CHECK(strstr(job, "\"state\":\"done\"") != NULL);
+    want = reference_renamed(&want_len);
+    want_hash = fnv1a_bytes(want, want_len);
+    if ((size_t)pkg_stub_verified_bytes != want_len || pkg_stub_hash != want_hash) {
+        fprintf(stderr, "url rename: served %llu bytes hash %08x, the reference's %zu hash %08x\n",
+                (unsigned long long)pkg_stub_verified_bytes, pkg_stub_hash, want_len, want_hash);
+        exit(1);
+    }
+    free(want);
+
+    /* A name that does not fit is refused before the installer starts. */
+    pkg_stub_hash = 0;
+    pkg_stub_verified_bytes = 0;
+    {
+        char *full = malloc(sizeof form + 512);
+
+        CHECK(full != NULL);
+        snprintf(full, sizeof form + 512, "%s&title=", form);
+        {
+            size_t i;
+
+            for (i = 0; i < 200; i++) strcat(full, "x");
+        }
+        install_and_wait(&u, full, job, sizeof job, NULL);
+        free(full);
+    }
+    CHECK(strstr(job, "\"error\":\"rename_too_long\"") != NULL);
+    CHECK(pkg_stub_verified_bytes == 0);
+    upstream_stop(&u);
+    printf("test-mgmt: url installs serve the reference's renamed bytes\n");
 }
 
 static void test_pkg_url(void)
@@ -993,6 +1146,7 @@ int main(void)
     test_hw_standby();
     test_hw_concurrent();
     test_pkg_url();
+    test_pkg_name();
     test_profile();
     printf("test-mgmt: ok\n");
     return 0;

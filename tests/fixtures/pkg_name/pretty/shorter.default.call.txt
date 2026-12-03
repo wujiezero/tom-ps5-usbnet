@@ -1,0 +1,4 @@
+how=one
+all=0
+name=Renamed Example
+

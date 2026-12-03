@@ -1,0 +1,8 @@
+previous=Rise of the Example-example.invalid-abc
+name=Per Language EN
+changed=2
+write_bytes=2278
+len=603131
+entry=en-US|Per Language EN
+entry=fr-FR|Rise of the Example-example.invalid-abc
+entry=ja-JP|言語ごとの名前

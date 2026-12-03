@@ -1,0 +1,9 @@
+previous=Rise of the Example-example.invalid-abc
+name=A Somewhat Longer Example Name
+changed=4
+write_bytes=2376
+len=603170
+entry=en-US|A Somewhat Longer Example Name
+entry=fr-FR|A Somewhat Longer Example Name
+entry=ja-JP|A Somewhat Longer Example Name
+entry=|A Somewhat Longer Example Name

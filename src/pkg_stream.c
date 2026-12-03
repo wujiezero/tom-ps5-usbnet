@@ -91,6 +91,9 @@ struct pkg_stream {
     pthread_mutex_t pull_lock;
     pthread_cond_t pull_cond;
     struct pull_slot pulls[STREAM_PULL_SLOTS];
+
+    /* The rename plan, when the package is being served renamed (see pkg_stream_set_overlay). */
+    const struct pkg_name_plan *overlay;
 };
 
 static uint64_t g_next_pull_id = 1;
@@ -474,6 +477,7 @@ static int stream_range_from_smb(struct pkg_stream *st, int fd, uint64_t offset,
             broken = 1;
             break;
         }
+        if (st->overlay) pkg_name_overlay(st->overlay, offset, buf, (size_t)n);
         if (fd_write_all(fd, buf, (size_t)n) != 0) {
             broken = -1;                /* client went away cleanly; keep SMB handle reusable */
             break;
@@ -487,96 +491,115 @@ static int stream_range_from_smb(struct pkg_stream *st, int fd, uint64_t offset,
     return broken != 0 ? -1 : 0;
 }
 
+/* One browser pull: `len` bytes of the package at `offset` into `out` (at most
+ * STREAM_BROWSER_CHUNK; the caller chunks). 0 on success, -1 when the tab did not answer. */
+static int browser_pull(struct pkg_stream *st, uint64_t offset, uint8_t *out, size_t len)
+{
+    int idx = -1, i, err = 0;
+    uint8_t *data = NULL;
+    struct timespec dl;
+
+    pthread_mutex_lock(&st->pull_lock);
+    while (!__atomic_load_n(&st->stop, __ATOMIC_RELAXED)) {
+        for (i = 0; i < STREAM_PULL_SLOTS; i++) {
+            if (st->pulls[i].state == PULL_FREE) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx >= 0) break;
+        pthread_cond_wait(&st->pull_cond, &st->pull_lock);
+    }
+    if (idx < 0 || __atomic_load_n(&st->stop, __ATOMIC_RELAXED)) {
+        pthread_mutex_unlock(&st->pull_lock);
+        return -1;
+    }
+    st->pulls[idx].state = PULL_NEEDED;
+    st->pulls[idx].id = __atomic_fetch_add(&g_next_pull_id, 1, __ATOMIC_RELAXED);
+    st->pulls[idx].offset = offset;
+    st->pulls[idx].len = len;
+    st->pulls[idx].data = NULL;
+    st->pulls[idx].inflight_since = 0;
+    pthread_cond_broadcast(&st->pull_cond);
+
+    {
+        long deadline_ms = stream_mono_ms() + STREAM_PULL_WAIT_MS;
+
+        while (!__atomic_load_n(&st->stop, __ATOMIC_RELAXED) &&
+               (st->pulls[idx].state == PULL_NEEDED || st->pulls[idx].state == PULL_INFLIGHT)) {
+            long left = deadline_ms - stream_mono_ms();
+
+            if (left <= 0) {
+                err = 1;
+                break;
+            }
+            clock_gettime(CLOCK_REALTIME, &dl);
+            if (left > 1000) left = 1000;
+            dl.tv_sec += left / 1000;
+            dl.tv_nsec += (left % 1000) * 1000000L;
+            if (dl.tv_nsec >= 1000000000L) {
+                dl.tv_sec++;
+                dl.tv_nsec -= 1000000000L;
+            }
+            (void)pthread_cond_timedwait(&st->pull_cond, &st->pull_lock, &dl);
+        }
+    }
+    if (!err && st->pulls[idx].state == PULL_READY && st->pulls[idx].data && st->pulls[idx].len == len) {
+        data = st->pulls[idx].data;
+        st->pulls[idx].data = NULL;
+    } else {
+        free(st->pulls[idx].data);
+        st->pulls[idx].data = NULL;
+        err = 1;
+    }
+    st->pulls[idx].state = PULL_FREE;
+    pthread_cond_broadcast(&st->pull_cond);
+    pthread_mutex_unlock(&st->pull_lock);
+
+    if (err || !data) return -1;
+    memcpy(out, data, len);
+    free(data);
+    return 0;
+}
+
 static int stream_range_from_browser(struct pkg_stream *st, int fd, uint64_t offset, uint64_t length)
 {
     uint64_t remaining = length;
+    uint8_t *data = malloc(STREAM_BROWSER_CHUNK);
 
+    if (!data) return -1;
     while (remaining > 0 && !__atomic_load_n(&st->stop, __ATOMIC_RELAXED)) {
         size_t ask = remaining < STREAM_BROWSER_CHUNK ? (size_t)remaining : STREAM_BROWSER_CHUNK;
-        int idx = -1, i, err = 0;
-        uint8_t *data = NULL;
-        struct timespec dl;
 
-        pthread_mutex_lock(&st->pull_lock);
-        while (!__atomic_load_n(&st->stop, __ATOMIC_RELAXED)) {
-            for (i = 0; i < STREAM_PULL_SLOTS; i++) {
-                if (st->pulls[i].state == PULL_FREE) {
-                    idx = i;
-                    break;
-                }
-            }
-            if (idx >= 0) break;
-            pthread_cond_wait(&st->pull_cond, &st->pull_lock);
-        }
-        if (idx < 0 || __atomic_load_n(&st->stop, __ATOMIC_RELAXED)) {
-            pthread_mutex_unlock(&st->pull_lock);
+        if (browser_pull(st, offset, data, ask) != 0) {
+            free(data);
             return -1;
         }
-        st->pulls[idx].state = PULL_NEEDED;
-        st->pulls[idx].id = __atomic_fetch_add(&g_next_pull_id, 1, __ATOMIC_RELAXED);
-        st->pulls[idx].offset = offset;
-        st->pulls[idx].len = ask;
-        st->pulls[idx].data = NULL;
-        st->pulls[idx].inflight_since = 0;
-        pthread_cond_broadcast(&st->pull_cond);
-
-        {
-            long deadline_ms = stream_mono_ms() + STREAM_PULL_WAIT_MS;
-
-            while (!__atomic_load_n(&st->stop, __ATOMIC_RELAXED) &&
-                (st->pulls[idx].state == PULL_NEEDED || st->pulls[idx].state == PULL_INFLIGHT)) {
-                long left = deadline_ms - stream_mono_ms();
-
-                if (left <= 0) {
-                    err = 1;
-                    break;
-                }
-                clock_gettime(CLOCK_REALTIME, &dl);
-                if (left > 1000) left = 1000;
-                dl.tv_sec += left / 1000;
-                dl.tv_nsec += (left % 1000) * 1000000L;
-                if (dl.tv_nsec >= 1000000000L) {
-                    dl.tv_sec++;
-                    dl.tv_nsec -= 1000000000L;
-                }
-                (void)pthread_cond_timedwait(&st->pull_cond, &st->pull_lock, &dl);
-            }
-        }
-        if (!err && st->pulls[idx].state == PULL_READY && st->pulls[idx].data && st->pulls[idx].len == ask) {
-            data = st->pulls[idx].data;
-            st->pulls[idx].data = NULL;
-        } else {
-            free(st->pulls[idx].data);
-            st->pulls[idx].data = NULL;
-            err = 1;
-        }
-        st->pulls[idx].state = PULL_FREE;
-        pthread_cond_broadcast(&st->pull_cond);
-        pthread_mutex_unlock(&st->pull_lock);
-
-        if (err || !data) return -1;
+        if (st->overlay) pkg_name_overlay(st->overlay, offset, data, ask);
         if (fd_write_all(fd, data, ask) != 0) {
             free(data);
             return -1;
         }
-        free(data);
         offset += ask;
         remaining -= ask;
         __atomic_add_fetch(&st->served, ask, __ATOMIC_RELAXED);
     }
+    free(data);
     return 0;
 }
-
 
 struct http_sink_ctx {
     int fd;
     struct pkg_stream *st;
+    uint64_t offset;            /* where the next bytes arrive */
 };
 
 static int http_sink(void *opaque, const unsigned char *data, size_t len)
 {
     struct http_sink_ctx *c = opaque;
 
+    if (c->st->overlay) pkg_name_overlay(c->st->overlay, c->offset, (void *)(uintptr_t)data, len);
+    c->offset += len;
     if (fd_write_all(c->fd, data, len) != 0) return -1;
     __atomic_add_fetch(&c->st->served, len, __ATOMIC_RELAXED);
     return 0;
@@ -587,7 +610,7 @@ static int http_sink(void *opaque, const unsigned char *data, size_t len)
  * http_fetch_stream, so a slow upstream is asked for every byte once. */
 static int stream_range_from_http(struct pkg_stream *st, int fd, uint64_t offset, uint64_t length)
 {
-    struct http_sink_ctx ctx = {fd, st};
+    struct http_sink_ctx ctx = {fd, st, offset};
     int rc;
 
     http_fetch_set_stop(&st->stop);
@@ -997,6 +1020,75 @@ void pkg_stream_url(const struct pkg_stream *st, char *out, size_t capacity)
 {
     if (!st || !out || !capacity) return;
     snprintf(out, capacity, "http://127.0.0.1:%u%s", (unsigned)st->port, st->url_path);
+}
+
+void pkg_stream_set_overlay(struct pkg_stream *st, const struct pkg_name_plan *plan)
+{
+    st->overlay = plan;
+}
+
+int pkg_stream_read_at(struct pkg_stream *st, uint64_t offset, void *buffer, size_t len)
+{
+    if (offset > st->size || len > st->size - offset) return -1;
+    if (st->browser_mode) {
+        uint8_t *out = buffer;
+        size_t remaining = len;
+
+        while (remaining > 0) {
+            size_t ask = remaining < STREAM_BROWSER_CHUNK ? remaining : STREAM_BROWSER_CHUNK;
+            int rc = browser_pull(st, offset, out, ask);
+
+            if (rc != 0) return -1;
+            offset += ask;
+            out += ask;
+            remaining -= ask;
+        }
+        return 0;
+    }
+    if (st->http_mode) {
+        int rc = http_fetch_range(&st->upstream, offset, offset + len - 1, st->validator, buffer, len);
+
+        return rc == 0 ? 0 : -1;
+    }
+    {
+        int slot = -1, broken = 0;
+        struct smb_session *s = NULL;
+        void *f = NULL;
+        uint8_t *out = buffer;
+        uint64_t remaining = len;
+        size_t chunk_cap, rsize;
+
+        if (acquire_smb_slot(st, &slot, &s, &f) != 0) return -1;
+        rsize = smb_read_size(s);
+        chunk_cap = rsize ? rsize : STREAM_DEFAULT_CHUNK;
+        if (chunk_cap > STREAM_MAX_CHUNK) chunk_cap = STREAM_MAX_CHUNK;
+        while (remaining > 0) {
+            size_t ask = remaining < chunk_cap ? remaining : chunk_cap;
+            long long n = -1;
+            int attempt;
+
+            for (attempt = 0; attempt <= STREAM_SMB_RETRIES; attempt++) {
+                n = smb_read(s, f, out, ask, offset);
+                if (n >= 0) break;
+                if ((n != SMB_DROPPED && n != SMB_TIMEOUT) || attempt == STREAM_SMB_RETRIES) break;
+                usleep(100000);
+                if (reopen_smb_slot(st, slot, &s, &f) != 0) {
+                    n = SMB_FAILED;
+                    break;
+                }
+            }
+            if (n <= 0) {
+                if (n < 0) __atomic_store_n(&st->last_smb_error, (int)n, __ATOMIC_RELAXED);
+                broken = 1;
+                break;
+            }
+            out += (size_t)n;
+            offset += (uint64_t)n;
+            remaining -= (size_t)n;
+        }
+        release_smb_slot(st, slot, s, f, broken);
+        return broken != 0 ? -1 : 0;
+    }
 }
 
 uint64_t pkg_stream_served(const struct pkg_stream *st)

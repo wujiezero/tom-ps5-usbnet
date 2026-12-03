@@ -1,0 +1,8 @@
+previous=Rise of the Example-example.invalid-abc
+name=Renamed Example
+changed=2
+write_bytes=2277
+len=603131
+entry=en-US|Renamed Example
+entry=fr-FR|Renamed Example
+entry=ja-JP|テストゲーム

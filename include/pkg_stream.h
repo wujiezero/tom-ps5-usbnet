@@ -5,6 +5,7 @@
  * installer to stream bytes over HTTP/1.1 206 Partial Content without staging on disk.
  * Owns a copy of server credentials (wiped on stop) and a small pool of SMB sessions
  * so concurrent Range connections each run safely on their own session. */
+#include "pkg_name.h"
 #include "smb_client.h"
 
 #include <stddef.h>
@@ -45,6 +46,15 @@ void pkg_stream_pull_requeue(struct pkg_stream *st);
 
 /* Writes http://127.0.0.1:<port>/pkg/<token>/package.pkg into `out`. */
 void pkg_stream_url(const struct pkg_stream *st, char *out, size_t capacity);
+
+/* Reads `len` bytes of the package at `offset` from its source (the NAS share, the browser
+ * tab, or the upstream URL), for reading a package's name and planning a rename before the
+ * installer starts. 0 on success; negative when the source failed. */
+int pkg_stream_read_at(struct pkg_stream *st, uint64_t offset, void *buffer, size_t len);
+
+/* Puts a rename plan's bytes over everything served from now on: the installer gets the
+ * package as it would read with the plan written into it. `plan` must outlive the stream. */
+void pkg_stream_set_overlay(struct pkg_stream *st, const struct pkg_name_plan *plan);
 
 /* Total payload bytes written to clients so far. */
 uint64_t pkg_stream_served(const struct pkg_stream *st);

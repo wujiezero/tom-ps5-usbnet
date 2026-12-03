@@ -1,0 +1,5 @@
+how=names
+all=0
+name=Rise of the Example-example.invalid-abc
+key=en-US|Per Language EN
+key=ja-JP|言語ごとの名前

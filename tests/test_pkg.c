@@ -150,6 +150,195 @@ static uint32_t fnv1a_file(const char *path, uint64_t start, size_t len)
     return h;
 }
 
+static void wait_job(const char *want_substr);
+
+static uint32_t fnv1a_bytes(const uint8_t *bytes, size_t len)
+{
+    uint32_t h = 2166136261u;
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        h ^= bytes[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static uint8_t *read_all(const char *path, size_t *out_len)
+{
+    FILE *f = fopen(path, "rb");
+    uint8_t *bytes;
+    long size;
+
+    CHECK(f != NULL);
+    CHECK(fseek(f, 0, SEEK_END) == 0);
+    size = ftell(f);
+    CHECK(size > 0 && fseek(f, 0, SEEK_SET) == 0);
+    bytes = malloc((size_t)size);
+    CHECK(bytes && fread(bytes, 1, (size_t)size, f) == (size_t)size);
+    fclose(f);
+    *out_len = (size_t)size;
+    return bytes;
+}
+
+/* The package the reference implementation's patch list produces, in memory. */
+static uint8_t *reference_renamed(const char *patch_path, size_t *out_len)
+{
+    static const char *const original = "tests/fixtures/pkg_name/pretty/original.pkg";
+    size_t pkg_len = 0, patch_len = 0;
+    uint8_t *pkg = read_all(original, &pkg_len), *patches = read_all(patch_path, &patch_len), *at = patches;
+    uint32_t count, i;
+
+    CHECK(patch_len >= 4);
+    count = (uint32_t)at[0] | ((uint32_t)at[1] << 8) | ((uint32_t)at[2] << 16) | ((uint32_t)at[3] << 24);
+    at += 4;
+    for (i = 0; i < count; i++) {
+        uint64_t offset = 0;
+        uint32_t len = 0, k;
+
+        for (k = 0; k < 8; k++) offset |= (uint64_t)at[k] << (8 * k);
+        at += 8;
+        for (k = 0; k < 4; k++) len |= (uint32_t)at[k] << (8 * k);
+        at += 4;
+        CHECK(offset + len <= pkg_len && (size_t)(at - patches) + len <= patch_len);
+        memcpy(pkg + offset, at, len);
+        at += len;
+    }
+    free(patches);
+    *out_len = pkg_len;
+    return pkg;
+}
+
+static void copy_file(const char *from, const char *to)
+{
+    size_t len = 0;
+    uint8_t *bytes = read_all(from, &len);
+    FILE *f = fopen(to, "wb");
+
+    CHECK(f && fwrite(bytes, 1, len, f) == len);
+    fclose(f);
+    free(bytes);
+}
+
+/* The install dialog's probe: what the package calls itself, and how long a new name may be. */
+static void test_name_probe(void)
+{
+    struct smb_server srv = {.host = "nas.test", .user = "me", .password = "pw"};
+    struct memory m = {0};
+    struct http_stream stream = {&m, memory_read, memory_write};
+    char path[600];
+
+    snprintf(path, sizeof path, "%s/media/rename.pkg", g_nas);
+    copy_file("tests/fixtures/pkg_name/pretty/original.pkg", path);
+    CHECK(pkg_install_smb_name(&srv, "media", "rename.pkg", &stream) == 0);
+    CHECK(m.out != NULL);
+    CHECK(strstr(m.out, "\"renamable\":true") != NULL);
+    CHECK(strstr(m.out, "\"name\":\"Rise of the Example-example.invalid-abc\"") != NULL);
+    CHECK(strstr(m.out, "\"default_language\":\"en-US\"") != NULL);
+    CHECK(strstr(m.out, "\"other_names\":1") != NULL);
+    CHECK(strstr(m.out, "\"room\":{\"default_name\":94,\"all_languages\":69,\"shared\":207") != NULL);
+    CHECK(strstr(m.out, "\"entry\":\"ja-JP\",\"name\":\"テストゲーム\"") != NULL || strstr(m.out, "\"key\":\"ja-JP\"") != NULL);
+    free(m.out);
+    CHECK(smb_fake_sessions == 0);
+
+    /* A package this cannot rename says why, and does not read as renamable. */
+    {
+        char retail[600];
+        FILE *f;
+
+        snprintf(retail, sizeof retail, "%s/media/retail.pkg", g_nas);
+        copy_file("tests/fixtures/pkg_name/pretty/original.pkg", retail);
+        f = fopen(retail, "r+b");
+        CHECK(f != NULL);
+        CHECK(fseek(f, 5, SEEK_SET) == 0 && fputc(0x80, f) == 0x80);
+        fclose(f);
+        memset(&m, 0, sizeof m);
+        stream.context = &m;
+        CHECK(pkg_install_smb_name(&srv, "media", "retail.pkg", &stream) == 0);
+        CHECK(m.out && strstr(m.out, "\"renamable\":false") && strstr(m.out, "\"refusal\":\"retail\""));
+        free(m.out);
+    }
+    printf("test-pkg: name probe reads the package's names and room\n");
+}
+
+/* An install whose bytes are the renamed package the reference implementation produced. */
+static void run_rename_install(const char *query, const char *patch_name, const char *want_state)
+{
+    struct smb_server srv = {.host = "nas.test", .user = "me", .password = "pw"};
+    struct memory m = {0};
+    struct http_stream stream = {&m, memory_read, memory_write};
+    struct pkg_rename rename;
+    char patches[600];
+    int status = 0;
+
+    CHECK(pkg_install_rename_query(query, &rename) == 0);
+    CHECK(rename.active);
+    pkg_stub_hash = 0;
+    pkg_stub_verified_bytes = 0;
+    pkg_stub_mode = 0;
+    pkg_stub_delay_ms = 0;
+    CHECK(pkg_install_smb(&srv, "media", "rename.pkg", &rename, "test1", &stream) == 0);
+    CHECK(m.out && sscanf(m.out, "HTTP/1.1 %d", &status) == 1 && status == 200);
+    free(m.out);
+    wait_job(want_state);
+    if (!strcmp(want_state, "\"state\":\"done\"")) {
+        size_t want_len = 0;
+        uint8_t *want;
+        uint32_t hash;
+
+        snprintf(patches, sizeof patches, "tests/fixtures/pkg_name/pretty/%s.patches", patch_name);
+        want = reference_renamed(patches, &want_len);
+        hash = fnv1a_bytes(want, want_len);
+        CHECK(pkg_stub_verified_bytes == want_len);
+        if (pkg_stub_hash != hash) {
+            fprintf(stderr, "%s: served hash %08x, the reference's %08x\n", patch_name, pkg_stub_hash, hash);
+            exit(1);
+        }
+        free(want);
+    } else {
+        CHECK(pkg_stub_verified_bytes == 0);
+    }
+    CHECK(smb_fake_sessions == 0);
+}
+
+static void test_rename_install(void)
+{
+    char path[600];
+
+    snprintf(path, sizeof path, "%s/media/rename.pkg", g_nas);
+    copy_file("tests/fixtures/pkg_name/pretty/original.pkg", path);
+
+    /* The default language's name, as the reference fixture renamed it. */
+    run_rename_install("title=Renamed%20Example&all=0", "shorter.default", "\"state\":\"done\"");
+    /* One name per language, both changed. */
+    run_rename_install(
+        "names=en-US%09Per%20Language%20EN%0Aja-JP%09%E8%A8%80%E8%AA%9E%E3%81%94%E3%81%A8%E3%81%AE%E5%90%8D%E5%89%8D",
+        "each.keys", "\"state\":\"done\"");
+    /* Every language the same name. */
+    run_rename_install("title=Every%20Language&all=1", "all.every", "\"state\":\"done\"");
+
+    /* A name that does not fit is refused before the installer is started. */
+    {
+        char query[512];
+        size_t i;
+
+        snprintf(query, sizeof query, "title=");
+        for (i = 0; i < 200; i++) strcat(query, "x");
+        run_rename_install(query, "", "\"error\":\"rename_too_long\"");
+    }
+    /* A retail-signed package is refused, and never served. */
+    {
+        FILE *f;
+
+        copy_file("tests/fixtures/pkg_name/pretty/original.pkg", path);
+        f = fopen(path, "r+b");
+        CHECK(f && fseek(f, 5, SEEK_SET) == 0 && fputc(0x80, f) == 0x80);
+        fclose(f);
+        run_rename_install("title=Renamed%20Example&all=0", "", "\"error\":\"rename_retail\"");
+    }
+    printf("test-pkg: renames serve the reference's bytes and refuse what it refuses\n");
+}
+
 static int parse_url(const char *url, uint16_t *port, char *path, size_t cap)
 {
     const char *p, *slash;
@@ -411,7 +600,7 @@ static void run_install_direct(const char *rel_path, const char *want_substr, in
     struct http_stream stream = {&m, memory_read, memory_write};
     int status = 0;
 
-    CHECK(pkg_install_smb(&srv, "media", rel_path, "test1", &stream) == 0);
+    CHECK(pkg_install_smb(&srv, "media", rel_path, NULL, "test1", &stream) == 0);
     CHECK(m.out && sscanf(m.out, "HTTP/1.1 %d", &status) == 1 && status == 200);
     free(m.out);
     if (cancel_after_start) {
@@ -707,6 +896,8 @@ int main(void)
     test_names();
     test_stream_server();
     test_install_orchestrator();
+    test_name_probe();
+    test_rename_install();
     test_browser_streaming();
 
     snprintf(command, sizeof command, "rm -rf '%s'", g_root);

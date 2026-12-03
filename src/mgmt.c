@@ -418,5 +418,6 @@ int mgmt_route(const struct http_request *r, struct http_stream *stream)
     result = profile_route(r, stream);
     if (result != HTTP_NOT_MINE) return result;
     if (!strcmp(r->path, "/mgmt/pkg/install") && !strcmp(r->method, "POST")) return pkg_install_url_route(r, stream);
+    if (!strcmp(r->path, "/mgmt/pkg/name") && !strcmp(r->method, "GET")) return pkg_install_url_name_route(r, stream);
     return HTTP_NOT_MINE;
 }

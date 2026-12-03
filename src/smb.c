@@ -907,13 +907,33 @@ static int install(const struct http_request *r, struct http_stream *stream)
 {
     char share[SHARE_BYTES], path[PATH_BYTES], client[CLIENT_BYTES];
     struct smb_server server;
+    struct pkg_rename rename;
     int result;
 
     if (query_share(r, share, path) != 0 || !path[0]) return error(stream, 400, "bad_path");
     if (!pkg_install_is_pkg_name(path)) return error(stream, 400, "not_pkg");
     if (server_of(r, &server) != 0) return error(stream, 404, "not_found");
+    if (pkg_install_rename_query(r->query, &rename) != 0) {
+        wipe(&server, sizeof server);
+        return error(stream, 400, "bad_request");
+    }
     parse_client(r, client);
-    result = pkg_install_smb(&server, share, path, client, stream);
+    result = pkg_install_smb(&server, share, path, &rename, client, stream);
+    wipe(&server, sizeof server);
+    return result;
+}
+
+/* The name the package gives its game, for the install dialog. */
+static int name(const struct http_request *r, struct http_stream *stream)
+{
+    char share[SHARE_BYTES], path[PATH_BYTES];
+    struct smb_server server;
+    int result;
+
+    if (query_share(r, share, path) != 0 || !path[0]) return error(stream, 400, "bad_path");
+    if (!pkg_install_is_pkg_name(path)) return error(stream, 400, "not_pkg");
+    if (server_of(r, &server) != 0) return error(stream, 404, "not_found");
+    result = pkg_install_smb_name(&server, share, path, stream);
     wipe(&server, sizeof server);
     return result;
 }
@@ -931,6 +951,7 @@ int smb_route(const struct http_request *r, struct http_stream *stream)
         if (!strcmp(path, "servers")) return servers(stream);
         if (!strcmp(path, "shares")) return shares(r, stream);
         if (!strcmp(path, "list")) return list(r, stream);
+        if (!strcmp(path, "name")) return name(r, stream);
     } else {
         if (!strcmp(path, "save")) return save(r, stream);
         if (!strcmp(path, "forget")) return forget(r, stream);
