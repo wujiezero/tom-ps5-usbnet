@@ -34,10 +34,13 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+#include <sys/resource.h>
+
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -59,6 +62,7 @@
 #define NATIVE_TICK_US 250000
 #define NATIVE_PORT_WAIT_S 30
 #define SLEEP_JUMP_MS 5000L             /* the wall clock ran on while the monotonic one stood */
+#define HEARTBEAT_MS 15000L             /* diagnosis: proof of life, wall clock and memory growth */
 
 enum page_on { PAGE_UNDECIDED, PAGE_USB, PAGE_NATIVE };
 enum local_on { LOCAL_NONE, LOCAL_LOOPBACK, LOCAL_EVERYWHERE };
@@ -95,6 +99,20 @@ void net_assert(const char *what, const char *file, int line)
     say("lwIP assertion %s at %s:%d", what, file, line);
     checkpoint();
     _exit(3);
+}
+
+/* Diagnosis for the silent exits: a line every HEARTBEAT_MS with the wall clock (the
+ * monotonic stamp stands still across rest mode) and the memory high-water mark. */
+static void heartbeat(long t)
+{
+    static long last;
+    struct rusage usage;
+    long rss = 0;
+
+    if (t - last < HEARTBEAT_MS) return;
+    last = t;
+    if (getrusage(RUSAGE_SELF, &usage) == 0) rss = usage.ru_maxrss;
+    say("beat: wall=%ld rss=%ldk page=%d local=%d link=%d", (long)time(NULL), rss, (int)g.page, (int)g.local, g.link_up);
 }
 
 static const char *chip_name(void)
@@ -451,6 +469,7 @@ static int keep_going(void)
 {
     long t = now_ms();
 
+    heartbeat(t);
     watch_link(t);
     watch_page(t);
     return !__atomic_load_n(&g.stop, __ATOMIC_RELAXED) && !vnd_gone();
@@ -675,6 +694,7 @@ static int run_native(void)
         usleep(NATIVE_TICK_US);
         w = wall_ms();
         m = now_ms();
+        heartbeat(m);
         if ((w - wall) - (m - mono) > SLEEP_JUMP_MS || local_http_broken()) {
             say("the listener is restarted: %s", local_http_broken() ? "it failed" : "the console slept");
             local_http_stop();
@@ -692,11 +712,20 @@ static int run_native(void)
     return 0;
 }
 
+/* Diagnosis: normal exits say "stopped" first; this line without it is a library
+ * calling exit() behind the program's back. */
+static void exit_reached(void)
+{
+    say("exit() reached");
+    checkpoint();
+}
+
 int main(void)
 {
     int result;
 
     signal(SIGPIPE, SIG_IGN);           /* the loader's socket may already be gone */
+    atexit(exit_reached);
     if (log_open() != 0) console_line("no log file: errno %d", errno);
     mp1_clocks_set_log(log_file_line);
     crash_set_stop(stop_signal);

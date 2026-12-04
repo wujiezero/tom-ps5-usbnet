@@ -97,7 +97,7 @@ static void catch_stop(int signo)
 void crash_log_start(void)
 {
     static const int fatal_signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGSYS};
-    static const int stop_signals[] = {SIGTERM, SIGHUP};
+    static const int stop_signals[] = {SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2};
     size_t i;
 
     for (i = 0; i < sizeof fatal_signals / sizeof fatal_signals[0]; i++) catch_signal(fatal_signals[i]);

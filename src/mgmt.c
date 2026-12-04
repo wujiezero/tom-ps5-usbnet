@@ -4,6 +4,7 @@
 #include "mgmt.h"
 #include "apps.h"
 #include "hw.h"
+#include "log.h"
 #include "pkg_install.h"
 #include "profile.h"
 #include "rp_pin.h"
@@ -374,11 +375,16 @@ static int g_standby_pending;
 static void *standby_thread(void *arg)
 {
     standby_fn enter = arg;
+    int rc;
 
     usleep(1000000);
     sony_lock();
-    (void)enter();
+    say("standby: entering");
+    checkpoint();
+    rc = enter();
+    say("standby: sceSystemStateMgrEnterStandby returned %#x", (unsigned)rc);
     sony_unlock();
+    checkpoint();
     __atomic_store_n(&g_standby_pending, 0, __ATOMIC_RELEASE);
     return NULL;
 }
