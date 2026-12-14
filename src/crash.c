@@ -2,12 +2,14 @@
 /* A fatal signal ends the log with the instruction, the address and the last step.
  * SIGKILL and a console reset leave nothing, which tells those two apart.
  *
- * The handler calls what a signal handler should not, because the process is going
- * anyway. SA_RESETHAND means a fault in here ends it at once. */
+ * Everything in fatal() and handle_stop() is strictly async-signal-safe: no __thread
+ * (which under -femulated-tls calls pthread_mutex_lock / malloc), no stdio/vsnprintf,
+ * and no log mutex. Output goes straight to log_emergency() (write + fsync). */
 #include "crash.h"
 #include "log.h"
 
 #include <signal.h>
+#include <stdint.h>
 #include <string.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -21,7 +23,52 @@
 static const char *volatile g_stage = "start";
 static void (*volatile g_on_stop)(void);
 static volatile sig_atomic_t g_stop_count;
-static __thread volatile sig_atomic_t g_in_fatal;
+static volatile sig_atomic_t g_in_fatal;
+static unsigned char g_altstack[32768];
+
+struct em_buf {
+    char data[256];
+    size_t used;
+};
+
+static void em_str(struct em_buf *b, const char *s)
+{
+    if (!s) s = "(null)";
+    while (*s && b->used < sizeof b->data) b->data[b->used++] = *s++;
+}
+
+static void em_dec(struct em_buf *b, int v)
+{
+    char tmp[16];
+    size_t n = 0;
+    unsigned u;
+
+    if (v < 0) {
+        em_str(b, "-");
+        u = (unsigned)(-(v + 1)) + 1u;
+    } else {
+        u = (unsigned)v;
+    }
+    do {
+        tmp[n++] = (char)('0' + (u % 10u));
+        u /= 10u;
+    } while (u && n < sizeof tmp);
+    while (n && b->used < sizeof b->data) b->data[b->used++] = tmp[--n];
+}
+
+static void em_hex(struct em_buf *b, uintptr_t v)
+{
+    static const char hex[] = "0123456789abcdef";
+    char tmp[20];
+    size_t n = 0;
+
+    em_str(b, "0x");
+    do {
+        tmp[n++] = hex[v & 0xfu];
+        v >>= 4;
+    } while (v && n < sizeof tmp);
+    while (n && b->used < sizeof b->data) b->data[b->used++] = tmp[--n];
+}
 
 void crash_stage(const char *what)
 {
@@ -46,30 +93,52 @@ __attribute__((weak)) int hw_guard_try_recover(int signo, void (*reinstall)(int)
 static void fatal(int signo, siginfo_t *info, void *context)
 {
     const ucontext_t *state = context;
+    struct em_buf b;
 
     /* An armed hardware getter faulted: jump back without disarming the handler
      * (no SA_RESETHAND window), so concurrent callers stay protected. */
     (void)hw_guard_try_recover(signo, NULL);
-    if (g_in_fatal) _exit(3);
-    g_in_fatal = 1;
+    if (__atomic_exchange_n(&g_in_fatal, 1, __ATOMIC_ACQ_REL)) _exit(3);
     signal(signo, SIG_DFL);
-    say("fatal signal %d: instruction %#lx, address %p, this ELF's handler at %p, last step: %s", signo,
-        FAULT_INSTRUCTION(state), info ? info->si_addr : NULL, (void *)fatal, g_stage);
-    checkpoint();
+    b.used = 0;
+    em_str(&b, "fatal signal ");
+    em_dec(&b, signo);
+    em_str(&b, ": instruction ");
+    em_hex(&b, (uintptr_t)FAULT_INSTRUCTION(state));
+    em_str(&b, ", address ");
+    em_hex(&b, (uintptr_t)(info ? info->si_addr : NULL));
+    em_str(&b, ", this ELF's handler at ");
+    em_hex(&b, (uintptr_t)(void *)fatal);
+    em_str(&b, ", last step: ");
+    em_str(&b, g_stage);
+    em_str(&b, "\n");
+    log_emergency(b.data, b.used);
     _exit(3);
 }
 
 static void handle_stop(int signo)
 {
     void (*fn)(void) = g_on_stop;
+    struct em_buf b;
 
-    if (fn && ++g_stop_count == 1) {
+    b.used = 0;
+    if (fn && __atomic_add_fetch(&g_stop_count, 1, __ATOMIC_ACQ_REL) == 1) {
+        em_str(&b, "signal ");
+        em_dec(&b, signo);
+        em_str(&b, ": stop requested, last step: ");
+        em_str(&b, g_stage);
+        em_str(&b, "\n");
+        log_emergency(b.data, b.used);
         fn();
         return;
     }
     signal(signo, SIG_DFL);
-    say("signal %d: stopping immediately, last step: %s", signo, g_stage);
-    checkpoint();
+    em_str(&b, "signal ");
+    em_dec(&b, signo);
+    em_str(&b, ": stopping immediately, last step: ");
+    em_str(&b, g_stage);
+    em_str(&b, "\n");
+    log_emergency(b.data, b.used);
     _exit(3);
 }
 
@@ -79,7 +148,7 @@ static void catch_signal(int signo)
 
     memset(&action, 0, sizeof action);
     action.sa_sigaction = fatal;
-    action.sa_flags = SA_SIGINFO;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
     sigaction(signo, &action, NULL);
 }
@@ -96,10 +165,15 @@ static void catch_stop(int signo)
 
 void crash_log_start(void)
 {
-    static const int fatal_signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGSYS};
+    static const int fatal_signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGSYS, SIGXCPU, SIGXFSZ};
     static const int stop_signals[] = {SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2};
+    stack_t alt;
     size_t i;
 
+    memset(&alt, 0, sizeof alt);
+    alt.ss_sp = g_altstack;
+    alt.ss_size = sizeof g_altstack;
+    (void)sigaltstack(&alt, NULL);
     for (i = 0; i < sizeof fatal_signals / sizeof fatal_signals[0]; i++) catch_signal(fatal_signals[i]);
     for (i = 0; i < sizeof stop_signals / sizeof stop_signals[0]; i++) catch_stop(stop_signals[i]);
     /* A browser that goes away must end a write, not the process. */

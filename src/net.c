@@ -3,6 +3,7 @@
  * which is what tcpip_input would do one frame at a time with
  * LWIP_TCPIP_CORE_LOCKING_INPUT, without taking the lock per frame. */
 #include "net.h"
+#include "log.h"
 
 #include "lwip/autoip.h"
 #include "lwip/dhcp.h"
@@ -10,6 +11,7 @@
 #include "lwip/netif.h"
 #include "lwip/prot/dhcp.h"
 #include "lwip/sockets.h"
+#include "lwip/stats.h"
 #include "lwip/tcpip.h"
 #include "netif/ethernet.h"
 
@@ -19,7 +21,7 @@
 #include <string.h>
 
 #define HTTP_PORT 80
-#define MAX_WORKERS 12
+#define MAX_WORKERS 24
 #define IO_TIMEOUT_S 30
 #define WORKER_STACK (1024 * 1024)
 #define WORKER_WAIT_MS 3000
@@ -37,7 +39,15 @@ static struct link_ops g_link;
 static uint8_t g_mac[6];
 static int g_up;
 static int g_workers;
+static unsigned long g_rejected, g_pbuf_drops, g_tx_drops;
 static pthread_mutex_t g_workers_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void note_drop(unsigned long *counter, const char *what)
+{
+    unsigned long n = __atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);
+
+    if (n <= 4 || !(n & (n - 1))) say("net: %s (%lu so far)", what, n);
+}
 
 static err_t link_output(struct netif *netif, struct pbuf *packet)
 {
@@ -46,7 +56,10 @@ static err_t link_output(struct netif *netif, struct pbuf *packet)
     (void)netif;
     if (packet->tot_len > MAX_FRAME) return ERR_IF;
     slot = g_link.reserve();
-    if (!slot) return ERR_IF;
+    if (!slot) {
+        note_drop(&g_tx_drops, "tx reserve timed out");
+        return ERR_IF;
+    }
     pbuf_copy_partial(packet, slot, packet->tot_len, 0);
     g_link.commit(packet->tot_len);
     return ERR_OK;
@@ -102,7 +115,10 @@ void net_frames(const struct frame *frames, int count)
     for (i = 0; i < count && g_up; i++) {
         struct pbuf *packet = pbuf_alloc(PBUF_RAW, (u16_t)frames[i].len, PBUF_POOL);
 
-        if (!packet) continue;          /* counted by lwIP as a pool error */
+        if (!packet) {
+            note_drop(&g_pbuf_drops, "rx pbuf pool empty");
+            continue;          /* counted by lwIP as a pool error */
+        }
         if (pbuf_take(packet, frames[i].data, (u16_t)frames[i].len) != ERR_OK ||
                 g_netif.input(packet, &g_netif) != ERR_OK)
             pbuf_free(packet);
@@ -247,7 +263,10 @@ int net_serve(const struct http_backend *backend, int (*keep_going)(void))
 
             if (fd < 0) break;
             connection_options(fd);
-            if (start_worker(backend, fd) != 0) lwip_close(fd);
+            if (start_worker(backend, fd) != 0) {
+                note_drop(&g_rejected, "http worker limit reached");
+                lwip_close(fd);
+            }
         }
     }
     lwip_close(listener);
@@ -259,6 +278,29 @@ int net_serve(const struct http_backend *backend, int (*keep_going)(void))
     }
     lwip_socket_thread_cleanup();
     return 0;
+}
+
+void net_stats(struct net_stats *out)
+{
+    memset(out, 0, sizeof *out);
+    pthread_mutex_lock(&g_workers_lock);
+    out->workers = g_workers;
+    pthread_mutex_unlock(&g_workers_lock);
+    out->rejected = __atomic_load_n(&g_rejected, __ATOMIC_RELAXED);
+    out->pbuf_drops = __atomic_load_n(&g_pbuf_drops, __ATOMIC_RELAXED);
+    out->tx_drops = __atomic_load_n(&g_tx_drops, __ATOMIC_RELAXED);
+#if MEM_STATS
+    out->mem_used = (unsigned long)lwip_stats.mem.used;
+    out->mem_max = (unsigned long)lwip_stats.mem.max;
+    out->mem_err = (unsigned long)lwip_stats.mem.err;
+#endif
+#if MEMP_STATS
+    if (lwip_stats.memp[MEMP_PBUF_POOL]) {
+        out->pbuf_used = (unsigned long)lwip_stats.memp[MEMP_PBUF_POOL]->used;
+        out->pbuf_max = (unsigned long)lwip_stats.memp[MEMP_PBUF_POOL]->max;
+        out->pbuf_err = (unsigned long)lwip_stats.memp[MEMP_PBUF_POOL]->err;
+    }
+#endif
 }
 
 void net_stop(void)

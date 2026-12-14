@@ -27,7 +27,15 @@ void net_link(int up);
 int net_up(void);
 /* The address the interface has now. Returns 0 if there is one. */
 int net_address(struct net_lease *lease);
+struct net_stats {
+    int workers;
+    unsigned long mem_used, mem_max, mem_err;
+    unsigned long pbuf_used, pbuf_max, pbuf_err;
+    unsigned long rejected, pbuf_drops, tx_drops;
+};
+
 /* Serves until keep_going() returns 0. */
 int net_serve(const struct http_backend *backend, int (*keep_going)(void));
+void net_stats(struct net_stats *out);
 void net_stop(void);
 #endif

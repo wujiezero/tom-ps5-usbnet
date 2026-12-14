@@ -22,7 +22,7 @@ struct memory {
 };
 
 static char g_root[256];
-static int g_lines, g_saw_name, g_saw_upload, g_saw_pace;
+static int g_lines, g_saw_name, g_saw_start, g_saw_upload, g_saw_fail, g_saw_pace;
 
 static ssize_t memory_read(void *context, void *data, size_t length)
 {
@@ -436,7 +436,7 @@ static void noted_upload(void)
     free(body);
     free(data);
     files_test_sample_ms = 30000;
-    CHECK(g_saw_upload && !g_saw_name);
+    CHECK(g_saw_start && g_saw_upload && g_saw_fail && !g_saw_name);
     CHECK(g_saw_pace >= 1 && g_saw_pace <= 16);
 }
 
@@ -665,7 +665,9 @@ static void remove_all(const char *path)
 static void note(const char *line)
 {
     if (strstr(line, "secret-name")) g_saw_name = 1;
+    if (strstr(line, "upload ") && strstr(line, ": start, ")) g_saw_start = 1;
     if (strstr(line, "upload ") && strstr(line, "closing fsync")) g_saw_upload = 1;
+    if (strstr(line, "upload ") && strstr(line, ": failed at ")) g_saw_fail = 1;
     if (strstr(line, "upload ") && strstr(line, " GiB: ") && strstr(line, "disk ") && strstr(line, "slowest write ")) g_saw_pace++;
     g_lines++;
 }

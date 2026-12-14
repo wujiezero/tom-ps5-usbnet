@@ -221,6 +221,34 @@ static void note_transfer(const char *what, const char *path, uint64_t bytes, lo
     g_log(line);
 }
 
+static void note_upload_start(const char *path, uint64_t bytes)
+{
+    char line[128];
+
+    if (!g_log || bytes < SYNC_FROM) return;
+    snprintf(line, sizeof line, "upload %.*s: start, %" PRIu64 " bytes", (int)root_length(path), path, bytes);
+    g_log(line);
+}
+
+static void note_upload_fail(const char *path, const char *stage, uint64_t done, uint64_t want, long ms, int code)
+{
+    char line[192];
+
+    if (!g_log) return;
+    snprintf(line, sizeof line, "upload %.*s: failed at %s, %" PRIu64 "/%" PRIu64 " bytes after %ld ms, errno %d",
+        (int)root_length(path), path, stage, done, want, ms, code);
+    g_log(line);
+}
+
+static void note_download_fail(const char *what, const char *path, long ms, int code)
+{
+    char line[160];
+
+    if (!g_log) return;
+    snprintf(line, sizeof line, "%s %.*s: failed after %ld ms, errno %d", what, (int)root_length(path), path, ms, code);
+    g_log(line);
+}
+
 /* ---- small replies -------------------------------------------------------- */
 
 static int reply(struct http_stream *stream, int status, const char *json)
@@ -888,11 +916,13 @@ static int upload(const struct http_request *r, struct http_stream *stream)
     if (fd < 0) return fail(stream);
     client_of(r, client);
     t = transfer_begin("upload", path, client, r->length);
+    note_upload_start(path, r->length);
     if (receive(r, stream, fd, &total, t, path) != 0) {
         code = errno;
         close(fd);
         unlink(part);
         transfer_end(t, "failed");
+        note_upload_fail(path, "receive", total, r->length, now_ms() - started, code);
         errno = code;
         return fail(stream);
     }
@@ -905,6 +935,7 @@ static int upload(const struct http_request *r, struct http_stream *stream)
             close(fd);
             unlink(part);
             transfer_end(t, "failed");
+            note_upload_fail(path, "fsync", total, r->length, now_ms() - started, code);
             errno = code;
             return fail(stream);
         }
@@ -914,6 +945,7 @@ static int upload(const struct http_request *r, struct http_stream *stream)
         code = errno;
         unlink(part);
         transfer_end(t, "failed");
+        note_upload_fail(path, "close", total, r->length, now_ms() - started, code);
         errno = code;
         return fail(stream);
     }
@@ -923,6 +955,7 @@ static int upload(const struct http_request *r, struct http_stream *stream)
             code = errno;
             unlink(part);
             transfer_end(t, "failed");
+            note_upload_fail(path, "rename", total, r->length, now_ms() - started, code);
             errno = code;
             return fail(stream);
         }
@@ -1037,6 +1070,7 @@ static int download(const struct http_request *r, struct http_stream *stream)
     close(fd);
     transfer_end(t, result ? "failed" : "done");
     if (!result) note_transfer("download", path, st.st_size ? last - first + 1 : 0, now_ms() - started, 0);
+    else if (st.st_size && last - first + 1 >= SYNC_FROM) note_download_fail("download", path, now_ms() - started, errno);
     return result;
 }
 
@@ -1188,6 +1222,7 @@ static int download_folder(const struct http_request *r, struct http_stream *str
     free(io_buf);
     transfer_end(t, result ? "failed" : "done");
     if (!result) note_transfer("folder download", path, bytes, now_ms() - started, 0);
+    else note_download_fail("folder download", path, now_ms() - started, errno);
     return result;
 }
 

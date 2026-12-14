@@ -121,15 +121,21 @@ static __thread sigjmp_buf g_hwg_jmp;
 static __thread volatile sig_atomic_t g_hwg_armed;
 static __thread const char *g_hwg_call;
 static __thread size_t g_hwg_call_len;
+/* Plain atomic count of threads currently inside HW_GUARD. Checked first in
+ * hw_guard_try_recover() so faults on unrelated threads never touch __thread
+ * (which under -femulated-tls calls pthread_mutex_lock / malloc). */
+static volatile sig_atomic_t g_hwg_active;
 
 int hw_guard_try_recover(int signo, void (*reinstall)(int))
 {
     static const char pfx[] = "hw: fault in Sony getter: ";
     static const char sfx[] = " (skipped, reported unavailable)\n";
 
-    if (!g_hwg_armed) return 0;
     if (signo != SIGSEGV && signo != SIGBUS) return 0;
+    if (__atomic_load_n(&g_hwg_active, __ATOMIC_ACQUIRE) <= 0) return 0;
+    if (!g_hwg_armed) return 0;
     g_hwg_armed = 0;
+    __atomic_sub_fetch(&g_hwg_active, 1, __ATOMIC_ACQ_REL);
     if (reinstall) reinstall(signo);
     (void)write(2, pfx, sizeof pfx - 1);
     if (g_hwg_call && g_hwg_call_len) (void)write(2, g_hwg_call, g_hwg_call_len);
@@ -138,17 +144,19 @@ int hw_guard_try_recover(int signo, void (*reinstall)(int))
     return 1;
 }
 
-#define HW_GUARD(label, stmt)                          \
-    do {                                               \
-        g_hwg_call = (label);                          \
-        g_hwg_call_len = sizeof(label) - 1;            \
-        if (sigsetjmp(g_hwg_jmp, 1) == 0) {            \
-            g_hwg_armed = 1;                           \
-            stmt;                                      \
-            g_hwg_armed = 0;                           \
-        } else {                                       \
-            g_hwg_armed = 0;                           \
-        }                                              \
+#define HW_GUARD(label, stmt)                                            \
+    do {                                                                 \
+        g_hwg_call = (label);                                            \
+        g_hwg_call_len = sizeof(label) - 1;                              \
+        if (sigsetjmp(g_hwg_jmp, 1) == 0) {                              \
+            g_hwg_armed = 1;                                             \
+            __atomic_add_fetch(&g_hwg_active, 1, __ATOMIC_RELEASE);      \
+            stmt;                                                        \
+            __atomic_sub_fetch(&g_hwg_active, 1, __ATOMIC_ACQ_REL);      \
+            g_hwg_armed = 0;                                             \
+        } else {                                                         \
+            g_hwg_armed = 0;                                             \
+        }                                                                \
     } while (0)
 
 static uint64_t now_us(void)

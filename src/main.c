@@ -102,7 +102,8 @@ void net_assert(const char *what, const char *file, int line)
 }
 
 /* Diagnosis for the silent exits: a line every HEARTBEAT_MS with the wall clock (the
- * monotonic stamp stands still across rest mode) and the memory high-water mark. */
+ * monotonic stamp stands still across rest mode), memory high-water mark, active workers
+ * and lwIP pool pressure, flushed to disk so even SIGKILL leaves the last sample. */
 static void heartbeat(long t)
 {
     static long last;
@@ -112,7 +113,17 @@ static void heartbeat(long t)
     if (t - last < HEARTBEAT_MS) return;
     last = t;
     if (getrusage(RUSAGE_SELF, &usage) == 0) rss = usage.ru_maxrss;
-    say("beat: wall=%ld rss=%ldk page=%d local=%d link=%d", (long)time(NULL), rss, (int)g.page, (int)g.local, g.link_up);
+    if (g.native) {
+        say("beat: wall=%ld rss=%ldk page=%d local=%d link=%d", (long)time(NULL), rss, (int)g.page, (int)g.local, g.link_up);
+    } else {
+        struct net_stats ns;
+
+        net_stats(&ns);
+        say("beat: wall=%ld rss=%ldk page=%d local=%d link=%d workers=%d mem=%lu/%lu(%lu) pbuf=%lu/%lu(%lu) drop=%lu/%lu/%lu",
+            (long)time(NULL), rss, (int)g.page, (int)g.local, g.link_up, ns.workers, ns.mem_used, ns.mem_max, ns.mem_err,
+            ns.pbuf_used, ns.pbuf_max, ns.pbuf_err, ns.rejected, ns.pbuf_drops, ns.tx_drops);
+    }
+    checkpoint();
 }
 
 static const char *chip_name(void)

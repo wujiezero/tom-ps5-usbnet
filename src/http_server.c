@@ -508,7 +508,7 @@ static int read_head(struct http_stream *stream, char *head, size_t carry, struc
         if (q->head_used == MAX_HEAD) return -1;
         n = stream->read(stream->context, head + q->head_used, MAX_HEAD - q->head_used);
         if (n < 0 && errno == EINTR) continue;
-        if (n == 0 && q->head_used == 0) return 1;
+        if (q->head_used == 0 && (n == 0 || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)))) return 1;
         if (n <= 0) return -1;
         q->head_used += (size_t)n;
         for (line = head; line + 3 < head + q->head_used; line++)

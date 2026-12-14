@@ -145,6 +145,19 @@ void checkpoint(void)
     pthread_mutex_unlock(&g_log_lock);
 }
 
+/* Async-signal-safe path for crash.c: writes directly to stdout and the log file
+ * without touching g_log_lock, __thread (emutls), malloc or stdio. */
+void log_emergency(const char *data, size_t length)
+{
+    int fd = __atomic_load_n(&g_log, __ATOMIC_RELAXED);
+
+    write_all(1, data, length);
+    if (fd >= 0) {
+        write_all(fd, data, length);
+        (void)fsync(fd);
+    }
+}
+
 /* Resolved at run time: a missing symbol at link level stops a payload before main(),
  * and a notification is not worth that. */
 void notify(const char *text)
